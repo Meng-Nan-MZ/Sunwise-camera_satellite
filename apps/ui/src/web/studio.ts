@@ -12,6 +12,7 @@ import { toClientQuaternion } from '../trajectory.ts';
 import { buildPose, sampleFrames, validateSubmission } from './domain.ts';
 import {
   applyNoise,
+  decodeGrayPng,
   encodeGrayPng,
   processCapture,
   IMAGE_PIPELINE_VERSION,
@@ -22,11 +23,11 @@ import { createZip } from './zip.ts';
 export const WEB_VERSION = '4.0.0-web';
 export const MEMORY_LIMIT = 256 * 1024 * 1024;
 type Status = 'running' | 'completed' | 'canceled' | 'failed';
+/** Only compressed outputs are retained; raw pixels are decoded from `clean` when needed. */
 export interface LocalFrame {
   id: string;
   clean: Uint8Array;
   noisy?: Uint8Array;
-  pixels: Uint8Array;
   pose: Uint8Array;
   label: Uint8Array;
   noiseMeta?: Uint8Array;
@@ -271,13 +272,20 @@ export class BrowserStudio {
         const label = new TextEncoder().encode(
           '0 ' + yolo.map((v) => v.toFixed(12)).join(' ') + '\n',
         );
-        const data = { id: frame.frame_id, ...output, pose: poseData, label };
+        // The 1 MiB raw grayscale buffer is deliberately dropped: the lossless clean PNG is
+        // the single retained source for later noise variants.
+        const data: LocalFrame = {
+          id: frame.frame_id,
+          clean: output.clean,
+          ...(output.noisy ? { noisy: output.noisy } : {}),
+          pose: poseData,
+          label,
+        };
         this.retain(
           job,
           data,
           output.clean.byteLength +
             (output.noisy?.byteLength ?? 0) +
-            output.pixels.byteLength +
             poseData.byteLength +
             label.byteLength,
         );
@@ -339,7 +347,11 @@ export class BrowserStudio {
         );
         const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', seedData));
         const frameSeed = new DataView(hash.buffer).getUint32(0, false);
-        const noisyPixels = applyNoise(sourceFrame.pixels, job.noise!, frameSeed);
+        const decoded = await decodeGrayPng(sourceFrame.clean);
+        if (decoded.width !== 1024 || decoded.height !== 1024)
+          throw new Error('原图尺寸不是 1024×1024，无法生成噪声版本。');
+        signal.throwIfAborted();
+        const noisyPixels = applyNoise(decoded.pixels, job.noise!, frameSeed);
         const noisy = await encodeGrayPng(noisyPixels, 1024, 1024);
         signal.throwIfAborted();
         const cleanHash = Array.from(

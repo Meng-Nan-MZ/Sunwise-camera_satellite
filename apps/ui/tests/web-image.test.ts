@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { inflateSync } from 'node:zlib';
+import { deflateSync, inflateSync } from 'node:zlib';
 import {
   applyNoise,
+  decodeGrayPng,
   encodeGrayPng,
   resizeLanczos,
   processCapture,
@@ -121,4 +122,92 @@ test('capture rejects CRC corruption and truncated PNG before platform image dec
     ),
     /truncated|incomplete/i,
   );
+});
+
+function pngChunk(name: string, data: Uint8Array) {
+  const out = new Uint8Array(data.length + 12),
+    view = new DataView(out.buffer);
+  view.setUint32(0, data.length);
+  out.set(new TextEncoder().encode(name), 4);
+  out.set(data, 8);
+  view.setUint32(data.length + 8, crc(out.subarray(4, data.length + 8)));
+  return out;
+}
+function handPng(width: number, height: number, raw: Uint8Array, ihdr = [8, 0, 0, 0, 0]) {
+  const header = new Uint8Array(13),
+    view = new DataView(header.buffer);
+  view.setUint32(0, width);
+  view.setUint32(4, height);
+  header.set(ihdr, 8);
+  return new Uint8Array(
+    Buffer.concat([
+      Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10),
+      pngChunk('IHDR', header),
+      pngChunk('IDAT', deflateSync(raw)),
+      pngChunk('IEND', new Uint8Array()),
+    ]),
+  );
+}
+/** Reference encoder applying one PNG filter type to every scanline. */
+function filtered(pixels: Uint8Array, width: number, height: number, filter: number) {
+  const raw = new Uint8Array((width + 1) * height);
+  for (let y = 0; y < height; y++) {
+    raw[y * (width + 1)] = filter;
+    for (let x = 0; x < width; x++) {
+      const at = (xx: number, yy: number) => (xx >= 0 && yy >= 0 ? pixels[yy * width + xx] : 0);
+      const a = at(x - 1, y),
+        b = at(x, y - 1),
+        c = at(x - 1, y - 1);
+      const p = a + b - c,
+        paeth =
+          Math.abs(p - a) <= Math.abs(p - b) && Math.abs(p - a) <= Math.abs(p - c)
+            ? a
+            : Math.abs(p - b) <= Math.abs(p - c)
+              ? b
+              : c;
+      const predictor = [0, a, b, (a + b) >>> 1, paeth][filter];
+      raw[y * (width + 1) + 1 + x] = (pixels[y * width + x] - predictor) & 255;
+    }
+  }
+  return raw;
+}
+test('decodeGrayPng round-trips encodeGrayPng exactly, including a full 1024² frame', async () => {
+  const small = Uint8Array.of(0, 127, 255, 3, 5, 8);
+  assert.deepEqual(await decodeGrayPng(await encodeGrayPng(small, 3, 2)), {
+    pixels: small,
+    width: 3,
+    height: 2,
+  });
+  const frame = Uint8Array.from({ length: 1024 * 1024 }, (_, i) => (i * 31 + (i >> 9)) & 255);
+  const decoded = await decodeGrayPng(await encodeGrayPng(frame, 1024, 1024));
+  assert.equal(decoded.width, 1024);
+  assert.equal(decoded.height, 1024);
+  assert.deepEqual(decoded.pixels, frame);
+});
+test('decodeGrayPng reverses every standard PNG scanline filter', async () => {
+  const width = 7,
+    height = 5,
+    pixels = Uint8Array.from({ length: width * height }, (_, i) => (i * 97 + 13) & 255);
+  for (let filter = 0; filter <= 4; filter++) {
+    const png = handPng(width, height, filtered(pixels, width, height, filter));
+    assert.deepEqual((await decodeGrayPng(png)).pixels, pixels, `filter ${filter}`);
+  }
+});
+test('decodeGrayPng rejects unsupported formats and corrupt data', async () => {
+  const good = await encodeGrayPng(Uint8Array.of(1, 2, 3, 4), 2, 2);
+  const raw = Uint8Array.of(0, 1, 2, 0, 3, 4);
+  const corruptCrc = good.slice();
+  corruptCrc[good.length - 1] ^= 1;
+  const bad: [string, Uint8Array][] = [
+    ['signature', Uint8Array.from(good, (v, i) => (i === 0 ? 0 : v))],
+    ['crc', corruptCrc],
+    ['truncated', good.subarray(0, good.length - 4)],
+    ['trailing', new Uint8Array(Buffer.concat([good, Uint8Array.of(0)]))],
+    ['rgb', handPng(2, 2, raw, [8, 2, 0, 0, 0])],
+    ['16-bit', handPng(2, 2, raw, [16, 0, 0, 0, 0])],
+    ['interlaced', handPng(2, 2, raw, [8, 0, 0, 0, 1])],
+    ['filter type', handPng(2, 2, Uint8Array.of(5, 1, 2, 0, 3, 4))],
+    ['short data', handPng(2, 2, Uint8Array.of(0, 1, 2))],
+  ];
+  for (const [name, png] of bad) await assert.rejects(decodeGrayPng(png), Error, name);
 });

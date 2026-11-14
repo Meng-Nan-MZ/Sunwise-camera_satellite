@@ -238,6 +238,95 @@ export async function encodeGrayPng(
   return output;
 }
 
+/**
+ * Strict lossless decoder for the 8-bit grayscale PNGs this pipeline writes. Session frames keep
+ * only compressed PNG bytes; noise variants recover the exact source pixels from them on demand.
+ * Accepts all five standard scanline filters; rejects interlace, other colour types/bit depths,
+ * CRC errors, truncation and trailing data.
+ */
+export async function decodeGrayPng(
+  png: Uint8Array,
+): Promise<{ pixels: Uint8Array; width: number; height: number }> {
+  if (!(png instanceof Uint8Array) || png.length < 8 + 25 + 12 + 12)
+    throw new Error('Invalid grayscale PNG.');
+  if (![137, 80, 78, 71, 13, 10, 26, 10].every((v, i) => png[i] === v))
+    throw new Error('Invalid grayscale PNG signature.');
+  if (typeof DecompressionStream === 'undefined')
+    throw new Error('This browser lacks PNG inflate support.');
+  const view = new DataView(png.buffer, png.byteOffset, png.byteLength);
+  let offset = 8,
+    width = 0,
+    height = 0,
+    hasEnd = false;
+  const data: Uint8Array[] = [];
+  while (offset < png.length) {
+    if (offset + 12 > png.length) throw new Error('Grayscale PNG is truncated.');
+    const length = view.getUint32(offset),
+      type = view.getUint32(offset + 4),
+      end = offset + length + 12;
+    if (end > png.length) throw new Error('Grayscale PNG chunk is truncated.');
+    if (crc32(png.subarray(offset + 4, end - 4)) !== view.getUint32(end - 4))
+      throw new Error('Grayscale PNG chunk CRC mismatch.');
+    if (offset === 8) {
+      if (type !== 0x49484452 || length !== 13) throw new Error('Grayscale PNG lacks IHDR.');
+      width = view.getUint32(offset + 8);
+      height = view.getUint32(offset + 12);
+      const [depth, colour, compression, filter, interlace] = png.subarray(
+        offset + 16,
+        offset + 21,
+      );
+      if (depth !== 8 || colour !== 0 || compression !== 0 || filter !== 0 || interlace !== 0)
+        throw new Error('Only 8-bit non-interlaced grayscale PNG is supported.');
+    } else if (type === 0x49444154) data.push(png.subarray(offset + 8, end - 4));
+    else if (type === 0x49454e44) {
+      if (length !== 0 || end !== png.length) throw new Error('Invalid grayscale PNG ending.');
+      hasEnd = true;
+    }
+    offset = end;
+  }
+  if (!hasEnd || !data.length) throw new Error('Grayscale PNG is incomplete.');
+  if (width < 1 || height < 1 || width * height > MAX_PIXELS)
+    throw new Error('Invalid grayscale PNG dimensions (maximum 4096² pixels).');
+  const stride = width + 1;
+  let raw: Uint8Array;
+  try {
+    raw = new Uint8Array(
+      await new Response(
+        new Blob(data as BlobPart[]).stream().pipeThrough(new DecompressionStream('deflate')),
+      ).arrayBuffer(),
+    );
+  } catch {
+    throw new Error('Grayscale PNG data cannot be inflated.');
+  }
+  if (raw.length !== stride * height) throw new Error('Grayscale PNG data size mismatch.');
+  const pixels = new Uint8Array(width * height);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * stride],
+      line = raw.subarray(y * stride + 1, (y + 1) * stride),
+      row = y * width,
+      above = row - width;
+    for (let x = 0; x < width; x++) {
+      const a = x > 0 ? pixels[row + x - 1] : 0,
+        b = y > 0 ? pixels[above + x] : 0,
+        c = x > 0 && y > 0 ? pixels[above + x - 1] : 0;
+      let predictor: number;
+      if (filter === 0) predictor = 0;
+      else if (filter === 1) predictor = a;
+      else if (filter === 2) predictor = b;
+      else if (filter === 3) predictor = (a + b) >>> 1;
+      else if (filter === 4) {
+        const p = a + b - c,
+          pa = Math.abs(p - a),
+          pb = Math.abs(p - b),
+          pc = Math.abs(p - c);
+        predictor = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      } else throw new Error('Invalid grayscale PNG scanline filter.');
+      pixels[row + x] = (line[x] + predictor) & 255;
+    }
+  }
+  return { pixels, width, height };
+}
+
 export async function processCapture(
   result: CaptureResult,
   noise: Noise,

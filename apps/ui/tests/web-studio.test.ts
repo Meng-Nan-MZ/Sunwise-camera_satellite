@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BrowserStudio } from '../src/web/studio.ts';
+import { applyNoise, decodeGrayPng, encodeGrayPng } from '../src/web/imagePipeline.ts';
 import type { CaptureDevice } from '../src/renderBridge.ts';
 import type { ModelInfo } from '../src/types.ts';
 const model = {
@@ -20,6 +21,9 @@ const model = {
   installation_source: 'simulation_default',
 } as ModelInfo;
 const bytes = (n = 3) => new Uint8Array(n).fill(128);
+// A real lossless clean PNG: noise variants decode their source pixels from it.
+const cleanPixels = Uint8Array.from({ length: 1024 * 1024 }, (_, i) => (i * 7 + (i >> 10)) & 255);
+const cleanPng = await encodeGrayPng(cleanPixels, 1024, 1024);
 function setup(capture?: CaptureDevice['capture'], limit?: number) {
   let captures = 0,
     disposals = 0,
@@ -39,10 +43,7 @@ function setup(capture?: CaptureDevice['capture'], limit?: number) {
       pose: () => ({ bbox_yolo: [0.5, 0.5, 0.2, 0.2], truth: 'fixed' }),
       process: async () => {
         processors++;
-        return {
-          clean: bytes(),
-          pixels: new Uint8Array(1024 * 1024).fill(128),
-        };
+        return { clean: cleanPng.slice(), pixels: cleanPixels.slice() };
       },
     },
     limit,
@@ -132,7 +133,12 @@ test('renderer failure retains complete frames, releases busy, permits retry', a
   studio.dispose();
 });
 test('memory limit refuses incomplete excess frame without exceeding accounting', async () => {
-  const { studio } = setup(undefined, 1024 * 1024 + 500);
+  const probe = setup();
+  probe.studio.startCapture();
+  await settled(probe.studio);
+  const frameBytes = probe.studio.getState().retained_bytes;
+  probe.studio.dispose();
+  const { studio } = setup(undefined, Math.floor(frameBytes * 1.5));
   studio.configure({ mode: 'coverage', count: 2 });
   const job = studio.startCapture();
   await settled(studio);
@@ -141,6 +147,69 @@ test('memory limit refuses incomplete excess frame without exceeding accounting'
   assert.ok(studio.getState().retained_bytes <= studio.getState().memory_limit);
   studio.removeJob(job.id);
   assert.equal(studio.getState().retained_bytes, 0);
+  studio.dispose();
+});
+test('retained frames keep only compressed outputs, not the 1 MiB raw pixel buffer', async () => {
+  const { studio } = setup();
+  studio.configure({ mode: 'coverage', count: 3 });
+  const job = studio.startCapture();
+  await settled(studio);
+  let expected = 0;
+  for (let i = 0; i < 3; i++) {
+    const frame = studio.getFrame(job.id, i)!;
+    assert.equal('pixels' in frame, false);
+    expected += frame.clean.byteLength + frame.pose.byteLength + frame.label.byteLength;
+  }
+  assert.equal(studio.getState().retained_bytes, expected);
+  assert.equal(studio.getJob(job.id).bytes, expected);
+  assert.ok(expected < 3 * 1024 * 1024, 'raw pixels must not be counted');
+  studio.dispose();
+});
+test('500-frame job fits the default session budget when PNGs are small', async () => {
+  const { studio } = setup();
+  studio.configure({ mode: 'coverage', count: 500 });
+  const job = studio.startCapture();
+  await settled(studio);
+  assert.equal(studio.getJob(job.id).status, 'completed');
+  assert.equal(studio.getJob(job.id).completed_frames, 500);
+  studio.dispose();
+});
+test('noise variant decoded from clean PNG is pixel-identical to noising the original pixels', async () => {
+  const { studio } = setup();
+  studio.configure({ mode: 'coverage', count: 2 });
+  const source = studio.startCapture();
+  await settled(studio);
+  const noise = { enabled: true, gaussian_sigma: 0.01, poisson_peak: 96 };
+  const variant = studio.addNoiseVariant({ job_id: source.id, noise, seed: 123 });
+  await settled(studio);
+  assert.equal(studio.getJob(variant.id).status, 'completed');
+  for (let i = 0; i < 2; i++) {
+    const frame = studio.getFrame(variant.id, i)!;
+    const hash = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(`satellite-web-noise-v1\x00123\x00${frame.id}`),
+    );
+    const frameSeed = new DataView(hash).getUint32(0, false);
+    const decoded = await decodeGrayPng(frame.noisy!);
+    assert.deepEqual(decoded.pixels, applyNoise(cleanPixels, noise, frameSeed));
+    assert.equal(JSON.parse(new TextDecoder().decode(frame.noiseMeta!)).noise_seed, frameSeed);
+  }
+  studio.dispose();
+});
+test('noise variant fails cleanly when a retained clean image is not a valid PNG', async () => {
+  const { studio } = setup();
+  const source = studio.startCapture();
+  await settled(studio);
+  studio.getFrame(source.id, 0)!.clean.fill(0, 0, 8);
+  const variant = studio.addNoiseVariant({
+    job_id: source.id,
+    noise: { enabled: true, gaussian_sigma: 0.01, poisson_peak: 96 },
+    seed: 1,
+  });
+  await settled(studio);
+  assert.equal(studio.getJob(variant.id).status, 'failed');
+  assert.match(studio.getJob(variant.id).error!, /PNG/);
+  assert.equal(studio.getJob(variant.id).completed_frames, 0);
   studio.dispose();
 });
 test('noise variant reuses clean pixels and unchanged pose/labels without rendering, source retained until child removed', async () => {
