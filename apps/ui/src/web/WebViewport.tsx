@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import Viewport from '../components/Viewport';
-import type { ModelInfo, QuaternionTuple, SceneSettings } from '../types';
+import { quaternionFromEuler } from '../scene';
+import type { EulerTuple, ModelInfo, QuaternionTuple, SceneSettings } from '../types';
 import type { ViewerCommand, ViewerModelStats, ViewerPreset, ViewerStyle } from '../viewer';
 import './viewer.css';
 
@@ -18,18 +19,18 @@ interface Props {
 }
 
 const modes: { value: Mode; label: string; hint: string }[] = [
-  { value: 'observe', label: '自由观察', hint: '拖动环绕 · 右键平移 · 滚轮缩放；拍摄参数保持不变' },
-  { value: 'pose', label: '拍照调姿', hint: '拖动修改拍摄姿态 · 滚轮调整拍摄距离' },
-  { value: 'capture', label: '拍摄预览', hint: '灰度拍摄视角 · 姿态与距离由右侧拍摄设置控制' },
+  { value: 'observe', label: '自由观察', hint: '拖动修改卫星姿态 · 右键平移 · 滚轮调整拍摄距离' },
+  { value: 'pose', label: '拍照调姿', hint: '拖动修改卫星姿态 · 滚轮调整拍摄距离' },
+  { value: 'capture', label: '拍摄预览', hint: '灰度拍摄视角 · 拖动调姿 · 滚轮调整拍摄距离' },
 ];
-const presets: { value: ViewerPreset; label: string }[] = [
-  { value: 'home', label: '默认' },
-  { value: 'front', label: '前' },
-  { value: 'back', label: '后' },
-  { value: 'left', label: '左' },
-  { value: 'right', label: '右' },
-  { value: 'top', label: '顶' },
-  { value: 'bottom', label: '底' },
+const presets: { value: ViewerPreset; label: string; euler: EulerTuple }[] = [
+  { value: 'home', label: '默认', euler: [0, 0, 0] },
+  { value: 'front', label: '前', euler: [0, 0, 0] },
+  { value: 'back', label: '后', euler: [0, 180, 0] },
+  { value: 'left', label: '左', euler: [0, -90, 0] },
+  { value: 'right', label: '右', euler: [0, 90, 0] },
+  { value: 'top', label: '顶', euler: [90, 0, 0] },
+  { value: 'bottom', label: '底', euler: [-90, 0, 0] },
 ];
 
 export default function WebViewport(props: Props) {
@@ -137,19 +138,15 @@ export default function WebViewport(props: Props) {
           rotating={!capturing && props.rotating}
           onStopRotation={props.onStopRotation}
           reset={0}
-          dragEnabled={mode === 'pose'}
-          previewOnly={observing}
+          dragEnabled={true}
+          previewOnly={false}
           onBeginPoseDrag={props.onStopRotation}
           poseEditEpoch={0}
           poseEditHint={modeHint}
-          distanceEditable={mode === 'pose'}
+          distanceEditable={true}
           automaticDistance={false}
-          onDistanceWheel={(...args) => {
-            if (mode === 'pose') props.onDistanceWheel(...args);
-          }}
-          onPoseChange={(quaternion) => {
-            if (mode === 'pose') props.onPoseChange(quaternion);
-          }}
+          onDistanceWheel={props.onDistanceWheel}
+          onPoseChange={props.onPoseChange}
           onReady={props.onReady}
           viewer={{ enabled: observing, style: capturing ? 'solid' : style, command }}
           onModelStats={onModelStats}
@@ -164,9 +161,13 @@ export default function WebViewport(props: Props) {
                 type="button"
                 key={preset.value}
                 aria-label={`${preset.label}视角`}
-                title={observing ? `${preset.label}视角` : '请切换到自由观察'}
-                disabled={!observing || !loaded}
-                onClick={() => issue(preset.value)}
+                title={`${preset.label}视角`}
+                disabled={!loaded}
+                onClick={() => {
+                  props.onStopRotation();
+                  props.onPoseChange(quaternionFromEuler(preset.euler));
+                  issue('fit');
+                }}
               >
                 {preset.label}
               </button>
@@ -175,7 +176,7 @@ export default function WebViewport(props: Props) {
           <div className="viewer-zoom" role="group" aria-label="观察缩放">
             <button
               type="button"
-              disabled={!observing || !loaded}
+              disabled={!loaded}
               onClick={() => issue('fit')}
               title="完整显示模型"
             >
@@ -183,16 +184,22 @@ export default function WebViewport(props: Props) {
             </button>
             <button
               type="button"
-              disabled={!observing || !loaded}
-              onClick={() => issue('zoomOut')}
+              disabled={!loaded}
+              onClick={() => {
+                props.onStopRotation();
+                props.onDistanceWheel(120, 0, 600);
+              }}
               aria-label="缩小观察视图"
             >
               −
             </button>
             <button
               type="button"
-              disabled={!observing || !loaded}
-              onClick={() => issue('zoomIn')}
+              disabled={!loaded}
+              onClick={() => {
+                props.onStopRotation();
+                props.onDistanceWheel(-120, 0, 600);
+              }}
               aria-label="放大观察视图"
             >
               ＋

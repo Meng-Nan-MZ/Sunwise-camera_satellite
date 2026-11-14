@@ -128,10 +128,21 @@ export class FormalRenderer implements CaptureDevice {
       }
       // GLB already uses engine geometry; source_to_body is metadata and is not applied again.
       configureCaptureMaterials(gltf.scene, { value: 1 });
+      const maxAnisotropy = Math.min(this.renderer.capabilities.getMaxAnisotropy(), 16);
       gltf.scene.traverse((object) => {
         if (object instanceof THREE.Mesh) {
           object.castShadow = true;
           object.receiveShadow = true;
+          for (const material of Array.isArray(object.material)
+            ? object.material
+            : [object.material]) {
+            for (const value of Object.values(material)) {
+              if (value instanceof THREE.Texture) {
+                value.anisotropy = Math.max(value.anisotropy, maxAnisotropy);
+                value.needsUpdate = true;
+              }
+            }
+          }
         }
       });
       this.asset = gltf.scene;

@@ -47,7 +47,11 @@ function logFactorial(k: number) {
 }
 
 /** Browser algorithm is reproducible for a seed; it does not reproduce NumPy's RNG stream. */
-export function applyNoise(pixels: Uint8Array, noise: Noise, seed: number): Uint8Array {
+export function applyNoise(
+  pixels: Uint8Array,
+  noise: Noise,
+  seed: number,
+): Uint8Array<ArrayBuffer> {
   validateNoise(noise, seed);
   if (!(pixels instanceof Uint8Array) || pixels.length > MAX_PIXELS)
     throw new Error('Invalid noise pixel buffer.');
@@ -159,7 +163,7 @@ export function resizeLanczos(
   height: number,
   outWidth: number,
   outHeight: number,
-): Uint8Array {
+): Uint8Array<ArrayBuffer> {
   validateImage(pixels, width, height);
   if (
     !Number.isSafeInteger(outWidth) ||
@@ -206,7 +210,7 @@ export async function encodeGrayPng(
   pixels: Uint8Array,
   width: number,
   height: number,
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
   validateImage(pixels, width, height);
   if (typeof CompressionStream === 'undefined')
     throw new Error('This browser lacks PNG deflate support.');
@@ -215,11 +219,11 @@ export async function encodeGrayPng(
     scanlines.set(pixels.subarray(y * width, (y + 1) * width), y * (width + 1) + 1);
   const compressed = new Uint8Array(
     await new Response(
-      new Blob([scanlines.buffer]).stream().pipeThrough(new CompressionStream('deflate')),
+      new Blob([scanlines]).stream().pipeThrough(new CompressionStream('deflate')),
     ).arrayBuffer(),
   );
   const header = new Uint8Array(13),
-    view = new DataView(header.buffer);
+    view = new DataView(header.buffer, header.byteOffset, header.byteLength);
   view.setUint32(0, width);
   view.setUint32(4, height);
   header[8] = 8; // color type 0, 8-bit gray
@@ -246,7 +250,7 @@ export async function encodeGrayPng(
  */
 export async function decodeGrayPng(
   png: Uint8Array,
-): Promise<{ pixels: Uint8Array; width: number; height: number }> {
+): Promise<{ pixels: Uint8Array<ArrayBuffer>; width: number; height: number }> {
   if (!(png instanceof Uint8Array) || png.length < 8 + 25 + 12 + 12)
     throw new Error('Invalid grayscale PNG.');
   if (![137, 80, 78, 71, 13, 10, 26, 10].every((v, i) => png[i] === v))
@@ -331,21 +335,31 @@ export async function processCapture(
   result: CaptureResult,
   noise: Noise,
   seed: number,
-): Promise<{ clean: Uint8Array; noisy?: Uint8Array; pixels: Uint8Array }> {
+): Promise<{
+  clean: Uint8Array<ArrayBuffer>;
+  noisy?: Uint8Array<ArrayBuffer>;
+  pixels: Uint8Array<ArrayBuffer>;
+}> {
   validateNoise(noise, seed);
   const base64 = result?.png_base64;
   if (
     typeof base64 !== 'string' ||
+    base64.length < 33 ||
     base64.length > 48 * 1024 * 1024 ||
-    base64.length % 4 !== 0 ||
-    !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)
+    base64.length % 4 !== 0
   )
     throw new Error('Invalid capture PNG base64.');
-  const raw = atob(base64),
-    bytes = Uint8Array.from(raw, (value) => value.charCodeAt(0));
+  let raw: string;
+  try {
+    raw = atob(base64);
+  } catch {
+    throw new Error('Invalid capture PNG base64.');
+  }
+  const bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
   if (bytes.length < 33 || ![137, 80, 78, 71, 13, 10, 26, 10].every((v, i) => bytes[i] === v))
     throw new Error('Invalid capture PNG signature.');
-  const header = new DataView(bytes.buffer);
+  const header = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   if (
     header.getUint32(8) !== 13 ||
     header.getUint32(12) !== 0x49484452 ||
@@ -374,11 +388,11 @@ export async function processCapture(
   if (!hasData || !hasEnd) throw new Error('Capture PNG is incomplete.');
   if (typeof createImageBitmap === 'undefined')
     throw new Error('This browser lacks image decoding support.');
-  const bitmap = await createImageBitmap(new Blob([bytes.buffer], { type: 'image/png' }), {
+  const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }), {
     colorSpaceConversion: 'none',
     premultiplyAlpha: 'none',
   });
-  let pixels: Uint8Array;
+  let pixels: Uint8Array<ArrayBuffer>;
   try {
     if (bitmap.width !== 2048 || bitmap.height !== 2048)
       throw new Error('Decoded capture dimensions differ from PNG header.');

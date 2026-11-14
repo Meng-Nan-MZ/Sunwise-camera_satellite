@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react';
-import { Euler, Quaternion } from 'three';
+import { useEffect, useRef, useState } from 'react';
 import WebViewport from './WebViewport';
 import type { EulerTuple, ModelInfo, SceneSettings } from '../types';
 import { BrowserStudio, WEB_VERSION } from './studio';
 import { bindWebMcp, createWebMcpTools } from './webmcp';
 import { modeLabels, statusLabels } from '../workbench';
 import { fromClientQuaternion } from '../trajectory';
+import { eulerFromQuaternion } from '../poseManipulation';
 import { distanceAfterWheel } from '../captureDistance';
 import './browser.css';
 
@@ -38,8 +38,8 @@ function Field({
   step?: number;
   unit?: string;
 }) {
-  const [text, setText] = useState(String(value));
-  useEffect(() => setText(String(Math.round(value * 1e6) / 1e6)), [value]);
+  const [text, setText] = useState(String(Math.round(value * 100) / 100));
+  useEffect(() => setText(String(Math.round(value * 100) / 100)), [value]);
   return (
     <label className="number-field">
       <span>{label}</span>
@@ -54,7 +54,7 @@ function Field({
           onChange={(e) => setText(e.target.value)}
           onBlur={() => {
             if (text.trim() !== '' && Number.isFinite(Number(text))) onCommit(Number(text));
-            setText(String(Math.round(value * 1e6) / 1e6));
+            setText(String(Math.round(value * 100) / 100));
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') e.currentTarget.blur();
@@ -65,14 +65,14 @@ function Field({
     </label>
   );
 }
-function useImage(bytes: Uint8Array | undefined) {
+function useImage(bytes: Uint8Array<ArrayBuffer> | undefined) {
   const [url, setUrl] = useState('');
   useEffect(() => {
     if (!bytes) {
       setUrl('');
       return;
     }
-    const next = URL.createObjectURL(new Blob([bytes.slice().buffer], { type: 'image/png' }));
+    const next = URL.createObjectURL(new Blob([bytes], { type: 'image/png' }));
     setUrl(next);
     return () => URL.revokeObjectURL(next);
   }, [bytes]);
@@ -143,11 +143,9 @@ function Workbench({ studio }: { studio: BrowserStudio }) {
     ? studio.getFrame(job.id, Math.min(frameIndex, Math.max(0, job.completed_frames - 1)))
     : undefined;
   const imageUrl = useImage(showNoisy && frame?.noisy ? frame.noisy : frame?.clean);
-  const euler = new Euler().setFromQuaternion(
-    new Quaternion(...fromClientQuaternion(scene.sat_quat)),
-    'XYZ',
-  );
-  const angles = [euler.x, euler.y, euler.z].map((n) => (n * 180) / Math.PI) as EulerTuple;
+  const prevAnglesRef = useRef<EulerTuple>([0, 0, 0]);
+  const angles = eulerFromQuaternion(fromClientQuaternion(scene.sat_quat), prevAnglesRef.current);
+  prevAnglesRef.current = angles;
   function act(action: () => unknown) {
     try {
       setError('');

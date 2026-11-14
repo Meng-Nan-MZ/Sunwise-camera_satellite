@@ -12,7 +12,15 @@ for (const model of catalog) {
   if (!/^[a-z0-9_]+$/.test(model.id)) throw new Error('Invalid model identifier');
   const source = path.resolve(root, model.preview_file);
   if (!source.startsWith(path.join(root, 'assets/models') + path.sep)) throw new Error('Asset outside model directory');
-  const bytes = await readFile(source);
+  let bytes;
+  try {
+    bytes = await readFile(source);
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      throw new Error(`\n[缺少模型资产] 无法读取模型文件: ${model.preview_file}\n请确保 assets/models/ 中已导入 GLB 模型（可运行 tools/sync-local-models.ps1 同步）。`);
+    }
+    throw err;
+  }
   const digest = createHash('sha256').update(bytes).digest('hex');
   if (digest !== model.preview_sha256) throw new Error(`Model hash mismatch: ${model.id}`);
   const destination = path.join(publicRoot, 'models', model.id);

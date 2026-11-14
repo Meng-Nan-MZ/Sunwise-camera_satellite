@@ -32,7 +32,7 @@
 }
 .viewer-stage {
   position: relative;
-  height: 440px;
+  height: clamp(500px, 60vh, 660px);
   min-height: 180px;
   margin: 0 16px;
   border: 2px solid #000;

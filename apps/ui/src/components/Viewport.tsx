@@ -5,10 +5,12 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { createViewerOrbit } from '../viewerControls';
 import { captureFov, toRenderQuaternion } from '../scene';
+import { DEFAULT_CAPTURE_DISTANCE } from '../captureDistance';
 import { applyArcballDrag } from '../poseManipulation';
 import { PreviewRotationClock } from '../previewRotation';
 import { createClientAxes } from '../renderCoordinates';
 import { configureCaptureMaterials } from '../captureMaterials';
+import { formalProfile } from '../formalProfile';
 import { errorMessage } from '../api';
 import type { ModelInfo, QuaternionTuple, SceneSettings, ViewMode } from '../types';
 import {
@@ -97,11 +99,14 @@ export default function Viewport(props: Props) {
       setDetail(`无法创建三维视口，请检查显卡与 WebGL 支持。${errorMessage(error)}`);
       return;
     }
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    const targetPixelRatio = () => Math.min(Math.max(window.devicePixelRatio || 1, 2), 2.5);
+    renderer.setPixelRatio(targetPixelRatio());
     renderer.setClearColor(0x030609);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.2;
+    renderer.toneMappingExposure = formalProfile.exposure;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     host.appendChild(renderer.domElement);
     const world = new THREE.Scene();
     const room = new RoomEnvironment();
@@ -109,7 +114,8 @@ export default function Viewport(props: Props) {
     const inspectionEnvironment = pmrem.fromScene(room, 0.04);
     room.dispose();
     pmrem.dispose();
-    world.environmentIntensity = 0.7;
+    world.environment = inspectionEnvironment.texture;
+    world.environmentIntensity = 0.5;
     const target = new THREE.Group();
     const captureGray = { value: props.mode === 'capture' ? 1 : 0 };
     world.add(target);
@@ -153,17 +159,11 @@ export default function Viewport(props: Props) {
       if (pointer !== undefined && canvas.hasPointerCapture(pointer))
         canvas.releasePointerCapture(pointer);
     };
-    const canEdit = () =>
-      !stopped &&
-      modelLoaded &&
-      latest.current.mode === 'inspect' &&
-      !latest.current.viewer?.enabled &&
-      latest.current.dragEnabled;
+    const canEdit = () => !stopped && modelLoaded && latest.current.dragEnabled;
     const observing = () => latest.current.mode === 'inspect' && !!latest.current.viewer?.enabled;
     const syncOrbit = () => {
       if (observing() && modelLoaded && !stopped) {
         if (!orbit) {
-          endDrag();
           orbit = createViewerOrbit(viewerCamera, canvas, viewerBounds.radius, viewerTarget);
         }
       } else if (orbit) {
@@ -183,6 +183,7 @@ export default function Viewport(props: Props) {
     };
     const onPointerDown = (event: PointerEvent) => {
       if (!canEdit() || drag || !event.isPrimary || event.button !== 0) return;
+      if (observing()) event.stopImmediatePropagation();
       // Pointer capture prevents the normal focus change. Commit a pending
       // number edit before taking the starting pose for this gesture.
       const focused = document.activeElement;
@@ -235,8 +236,8 @@ export default function Viewport(props: Props) {
     };
     const onWheel = (event: WheelEvent) => {
       event.preventDefault();
-      if (observing()) return;
       if (stopped || !modelLoaded || !latest.current.distanceEditable) return;
+      if (observing()) event.stopImmediatePropagation();
       // A wheel event does not normally leave an input. Apply its draft before
       // the functional distance update so a just-typed value is not lost.
       const focused = document.activeElement;
@@ -244,25 +245,53 @@ export default function Viewport(props: Props) {
       if (!latest.current.distanceEditable) return;
       latest.current.onDistanceWheel(event.deltaY, event.deltaMode, Math.max(1, host.clientHeight));
     };
-    canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointerdown', onObservationStart, true);
+    canvas.addEventListener('pointerdown', onPointerDown, true);
     canvas.addEventListener('wheel', syncOrbit, true);
     canvas.addEventListener('pointermove', onPointerMove);
     canvas.addEventListener('pointerup', onPointerUp);
     canvas.addEventListener('pointercancel', onPointerCancel);
     canvas.addEventListener('lostpointercapture', onPointerCancel);
-    canvas.addEventListener('wheel', onWheel, { passive: false });
+    canvas.addEventListener('wheel', onWheel, { passive: false, capture: true });
     window.addEventListener('blur', endDrag);
     const sun = new THREE.DirectionalLight(0xffffff, 4);
-    const ambient = new THREE.HemisphereLight(0xdceaff, 0x4e535c, 0.5);
-    const fill = new THREE.DirectionalLight(0xc3d9ff, 0.8);
-    fill.position.set(-radius * 3, radius * 2, radius * 3);
-    world.add(sun, ambient, fill);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(formalProfile.shadow_map_size, formalProfile.shadow_map_size);
+    sun.shadow.bias = formalProfile.shadow_bias;
+    sun.shadow.normalBias = radius * formalProfile.shadow_normal_bias_radius;
+    const shadowExtent = radius * formalProfile.shadow_extent_radius;
+    Object.assign(sun.shadow.camera, {
+      left: -shadowExtent,
+      right: shadowExtent,
+      top: shadowExtent,
+      bottom: -shadowExtent,
+      near: Math.max(0.001, radius * 0.001),
+      far: radius * formalProfile.shadow_far_radius,
+    });
+    sun.shadow.camera.updateProjectionMatrix();
+    const ambient = new THREE.HemisphereLight(0xdceaff, 0x4e535c, 0.28);
+    const fill = new THREE.DirectionalLight(0xffffff, formalProfile.fill_intensity);
+    fill.position.fromArray([...formalProfile.fill_position_radius]).multiplyScalar(radius);
+    world.add(sun, sun.target, ambient, fill);
     let size = { width: 1, height: 1 };
+    let baseObservationDistance = radius * 2.5;
     const fitObservation = (direction?: THREE.Vector3) => {
       const center = viewerBounds.center.clone().applyQuaternion(target.quaternion);
       const facing = direction ?? viewerCamera.position.clone().sub(orbit?.target ?? viewerTarget);
       fitViewerCamera(viewerCamera, center, viewerBounds.radius, size.width / size.height, facing);
+      baseObservationDistance = viewerCamera.position.distanceTo(center);
+      const distanceScale = latest.current.scene.distance_m / DEFAULT_CAPTURE_DISTANCE;
+      const offset = viewerCamera.position
+        .clone()
+        .sub(center)
+        .setLength(
+          THREE.MathUtils.clamp(
+            baseObservationDistance * distanceScale,
+            viewerBounds.radius * 1.05,
+            viewerBounds.radius * 100,
+          ),
+        );
+      viewerCamera.position.copy(center).add(offset);
       viewerTarget.copy(center);
       if (orbit) {
         orbit.target.copy(center);
@@ -277,6 +306,7 @@ export default function Viewport(props: Props) {
         orbit = undefined;
       }
       size = { width: Math.max(host.clientWidth, 1), height: Math.max(host.clientHeight, 1) };
+      renderer.setPixelRatio(targetPixelRatio());
       renderer.setSize(size.width, size.height, false);
       if (props.viewer && modelLoaded) fitObservation();
     };
@@ -342,8 +372,9 @@ export default function Viewport(props: Props) {
         lastReset = current.reset;
       }
       ambient.visible = inspect;
-      fill.visible = inspect;
-      world.environment = inspect ? inspectionEnvironment.texture : null;
+      fill.visible = true;
+      world.environment = inspectionEnvironment.texture;
+      world.environmentIntensity = inspect ? 0.5 : formalProfile.environment_intensity;
       const azimuth = THREE.MathUtils.degToRad(current.scene.lighting.azimuth_deg);
       const elevation = THREE.MathUtils.degToRad(current.scene.lighting.elevation_deg);
       sun.position
@@ -352,8 +383,10 @@ export default function Viewport(props: Props) {
           Math.sin(elevation),
           Math.cos(elevation) * Math.cos(azimuth),
         )
-        .multiplyScalar(radius * 5);
-      sun.intensity = inspect ? 2 : current.scene.lighting.energy;
+        .multiplyScalar(radius * formalProfile.shadow_distance_radius);
+      sun.intensity = inspect
+        ? Math.max(current.scene.lighting.energy, 1.5)
+        : current.scene.lighting.energy;
       const distance = current.scene.distance_m;
       captureCamera.position.set(0, 0, distance);
       captureCamera.lookAt(0, 0, 0);
@@ -368,6 +401,17 @@ export default function Viewport(props: Props) {
       // Both preview styles share the physical capture distance and fixed FOV.
       // Inspection lighting and optional display-only rotation are local here.
       if (observing()) {
+        const center = orbit?.target ?? viewerTarget;
+        const offset = viewerCamera.position.clone().sub(center);
+        if (offset.lengthSq() > 0) {
+          const distanceScale = current.scene.distance_m / DEFAULT_CAPTURE_DISTANCE;
+          const desiredDistance = THREE.MathUtils.clamp(
+            baseObservationDistance * distanceScale,
+            viewerBounds.radius * 1.05,
+            viewerBounds.radius * 100,
+          );
+          viewerCamera.position.copy(center).add(offset.setLength(desiredDistance));
+        }
         orbit?.update();
         renderer.render(world, viewerCamera);
       } else {
@@ -401,8 +445,23 @@ export default function Viewport(props: Props) {
           throw new Error('模型纹理加载失败，请检查模型资源和本机服务的资源访问策略。');
         }
         let meshCount = 0;
+        const maxAnisotropy = Math.min(renderer.capabilities.getMaxAnisotropy(), 16);
         gltf.scene.traverse((object) => {
-          if (object instanceof THREE.Mesh) meshCount++;
+          if (object instanceof THREE.Mesh) {
+            meshCount++;
+            object.castShadow = true;
+            object.receiveShadow = true;
+            for (const material of Array.isArray(object.material)
+              ? object.material
+              : [object.material]) {
+              for (const value of Object.values(material)) {
+                if (value instanceof THREE.Texture) {
+                  value.anisotropy = Math.max(value.anisotropy, maxAnisotropy);
+                  value.needsUpdate = true;
+                }
+              }
+            }
+          }
         });
         if (meshCount === 0) {
           disposeObject(gltf.scene);
@@ -422,7 +481,7 @@ export default function Viewport(props: Props) {
           const { W, X, Y, Z } = latest.current.scene.sat_quat;
           target.quaternion.fromArray(toRenderQuaternion([X, Y, Z, W]));
           // Fit a newly selected model independently of its capture distance.
-          fitObservation(viewerPresetDirection('home'));
+          fitObservation(viewerPresetDirection('front'));
           syncOrbit();
         }
         setStatus('ready');
@@ -446,18 +505,19 @@ export default function Viewport(props: Props) {
       endDrag();
       orbit?.dispose();
       display?.dispose();
-      canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointerdown', onObservationStart, true);
+      canvas.removeEventListener('pointerdown', onPointerDown, true);
       canvas.removeEventListener('wheel', syncOrbit, true);
       canvas.removeEventListener('pointermove', onPointerMove);
       canvas.removeEventListener('pointerup', onPointerUp);
       canvas.removeEventListener('pointercancel', onPointerCancel);
       canvas.removeEventListener('lostpointercapture', onPointerCancel);
-      canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('wheel', onWheel, true);
       window.removeEventListener('blur', endDrag);
       renderer.domElement.removeEventListener('webglcontextlost', onLost);
       disposeObject(world);
       inspectionEnvironment.dispose();
+      sun.shadow.dispose();
       renderer.dispose();
       renderer.forceContextLoss();
       renderer.domElement.remove();

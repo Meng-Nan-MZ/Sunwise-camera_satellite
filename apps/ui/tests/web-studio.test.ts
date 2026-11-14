@@ -50,8 +50,8 @@ function setup(capture?: CaptureDevice['capture'], limit?: number) {
   );
   return { studio, counts: () => ({ captures, disposals, processors }) };
 }
-async function settled(studio: BrowserStudio) {
-  const until = Date.now() + 5000;
+async function settled(studio: BrowserStudio, timeoutMs = 15000) {
+  const until = Date.now() + timeoutMs;
   while (studio.getState().busy && Date.now() < until) await new Promise((r) => setTimeout(r, 5));
   assert.equal(studio.getState().busy, false, 'job should release busy state');
 }

@@ -26,11 +26,11 @@ type Status = 'running' | 'completed' | 'canceled' | 'failed';
 /** Only compressed outputs are retained; raw pixels are decoded from `clean` when needed. */
 export interface LocalFrame {
   id: string;
-  clean: Uint8Array;
-  noisy?: Uint8Array;
-  pose: Uint8Array;
-  label: Uint8Array;
-  noiseMeta?: Uint8Array;
+  clean: Uint8Array<ArrayBuffer>;
+  noisy?: Uint8Array<ArrayBuffer>;
+  pose: Uint8Array<ArrayBuffer>;
+  label: Uint8Array<ArrayBuffer>;
+  noiseMeta?: Uint8Array<ArrayBuffer>;
 }
 export interface LocalJob {
   id: string;
@@ -346,7 +346,10 @@ export class BrowserStudio {
           `satellite-web-noise-v1\0${job.seed}\0${sourceFrame.id}`,
         );
         const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', seedData));
-        const frameSeed = new DataView(hash.buffer).getUint32(0, false);
+        const frameSeed = new DataView(hash.buffer, hash.byteOffset, hash.byteLength).getUint32(
+          0,
+          false,
+        );
         const decoded = await decodeGrayPng(sourceFrame.clean);
         if (decoded.width !== 1024 || decoded.height !== 1024)
           throw new Error('原图尺寸不是 1024×1024，无法生成噪声版本。');
@@ -355,7 +358,7 @@ export class BrowserStudio {
         const noisy = await encodeGrayPng(noisyPixels, 1024, 1024);
         signal.throwIfAborted();
         const cleanHash = Array.from(
-          new Uint8Array(await crypto.subtle.digest('SHA-256', sourceFrame.clean.slice().buffer)),
+          new Uint8Array(await crypto.subtle.digest('SHA-256', sourceFrame.clean)),
           (v) => v.toString(16).padStart(2, '0'),
         ).join('');
         signal.throwIfAborted();
