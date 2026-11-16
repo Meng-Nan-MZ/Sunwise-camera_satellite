@@ -1,0 +1,13 @@
+# Dependencies & junctions
+node_modules
+node_modules/
+
+# Build & Vite cache
+dist/
+.vite-cache/
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db

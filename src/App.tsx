@@ -1,0 +1,3100 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as THREE from 'three';
+import type {
+  BackdropMode,
+  BatchSynthConfig,
+  CapturedSample,
+  ConcreteBackdrop,
+  ExportStructureMode,
+  LiveTelemetry,
+  ManualCameraState,
+  NoisePreset,
+  OpticsMode,
+  ResolutionOption,
+  SamplingStrategy,
+  SatelliteModel,
+  SensorColorMode,
+  ThemeMode,
+  TrajectoryWaypoint,
+} from './types.ts';
+import {
+  OrbitalCaptureEngine,
+  regenerateSamplesNoise,
+  synthesizeNoisyBlobFromClean,
+  tierNoiseSeed,
+  type BatchProgressInfo,
+} from './core/captureEngine.ts';
+import {
+  buildConciseDatasetFiles,
+  buildDatasetFiles,
+  buildIncrementalNoiseFiles,
+  planDatasetSplit,
+  writeDatasetToDirectory,
+  type FileData,
+} from './core/exporter.ts';
+import { buildZipInBackground } from './core/workerClient.ts';
+import {
+  computeSixSphericalAngles,
+  interpolateTrajectoryWaypoints,
+} from './core/poseTruth.ts';
+import { SeededRandom, sampleUniformQuaternion } from './core/prng.ts';
+import {
+  THEME_STORAGE_KEY,
+  applyThemeMode,
+  readStoredThemeMode,
+  resolveEffectiveTheme,
+  runViewTransition,
+  syncPopoverFallbackPosition,
+  useRovingFocusGroupFallback,
+} from './utils/dom.ts';
+import OpticalViewfinder, { OBB_EDGES } from './components/OpticalViewfinder.tsx';
+import CoverageSphere, { computeSphereCoveragePct } from './components/CoverageSphere.tsx';
+import DatasetInspectorModal from './components/DatasetInspectorModal.tsx';
+import DatasetAnalyticsView from './components/DatasetAnalyticsView.tsx';
+
+const CONFIG_LABELS: Record<string, string> = {
+  all: '全部构型',
+  single_panel: '单帆板',
+  double_panel: '双帆板',
+  multi_panel: '多帆板',
+  no_panel: '无帆板',
+  custom: '自定义',
+};
+
+const CONFIG_BADGE_SHORT: Record<string, string> = {
+  single_panel: '单帆板',
+  double_panel: '双帆板',
+  multi_panel: '多帆板',
+  no_panel: '无帆板',
+  custom: '导入',
+};
+
+const STRATEGY_SHORT: Record<SamplingStrategy, string> = {
+  fibonacci_sphere: '球面均匀',
+  random_so3: 'SO(3)随机',
+  flyby_sequence: '交会轨迹',
+  custom_trajectory: '自定义轨迹',
+};
+
+const BACKDROP_SHORT: Record<BackdropMode, string> = {
+  black: '纯净深空',
+  mixed: '四域混合',
+  starfield: '深空星场',
+  earth_limb: '大气边缘',
+  earth_nadir: '低轨云海',
+};
+
+const DEFAULT_TRAJECTORY_WAYPOINTS: TrajectoryWaypoint[] = [
+  { id: 'wp_start', label: '起点', eulerDeg: [0, -180, 0], distanceKm: 20, shiftX: 0, shiftY: 0 },
+  { id: 'wp_end', label: '终点', eulerDeg: [0, 180, 0], distanceKm: 20, shiftX: 0, shiftY: 0 },
+];
+
+const TRAJECTORY_TEMPLATES: {
+  id: string;
+  label: string;
+  waypoints: TrajectoryWaypoint[];
+}[] = [
+  {
+    id: 'yaw_360',
+    label: '偏航 360° 环扫',
+    waypoints: [
+      { id: 't_yaw_0', eulerDeg: [0, -180, 0], distanceKm: 20, shiftX: 0, shiftY: 0 },
+      { id: 't_yaw_1', eulerDeg: [0, 180, 0], distanceKm: 20, shiftX: 0, shiftY: 0 },
+    ],
+  },
+  {
+    id: 'pitch_sweep',
+    label: '俯仰 -80°→+80°',
+    waypoints: [
+      { id: 't_pit_0', eulerDeg: [-80, -25, 0], distanceKm: 20, shiftX: 0, shiftY: 0 },
+      { id: 't_pit_1', eulerDeg: [80, -25, 0], distanceKm: 20, shiftX: 0, shiftY: 0 },
+    ],
+  },
+  {
+    id: 'approach_30_10',
+    label: '30→10km 定姿逼近',
+    waypoints: [
+      { id: 't_app_0', eulerDeg: [18, -35, 6], distanceKm: 30, shiftX: 0, shiftY: 0 },
+      { id: 't_app_1', eulerDeg: [18, -35, 6], distanceKm: 10, shiftX: 0, shiftY: 0 },
+    ],
+  },
+  {
+    id: 'tumble_flyby',
+    label: '复合翻滚逼近',
+    waypoints: [
+      { id: 't_tum_0', eulerDeg: [-45, -120, -25], distanceKm: 28, shiftX: -0.15, shiftY: 0.1 },
+      { id: 't_tum_1', eulerDeg: [0, 0, 0], distanceKm: 18, shiftX: 0, shiftY: 0 },
+      { id: 't_tum_2', eulerDeg: [55, 135, 35], distanceKm: 10, shiftX: 0.15, shiftY: -0.1 },
+    ],
+  },
+];
+
+interface RecipePreset {
+  id: string;
+  label: string;
+  sub: string;
+  patch: Partial<BatchSynthConfig>;
+}
+
+const DATASET_RECIPES: RecipePreset[] = [
+  {
+    id: 'pose_benchmark',
+    label: '位姿真值基准',
+    sub: '20 张/款 · 1024 纯黑无噪',
+    patch: {
+      opticsMode: 'auto_fit',
+      strategy: 'fibonacci_sphere',
+      samplesPerModel: 20,
+      resolution: 1024,
+      colorMode: 'mono',
+      distanceRangeKm: [10, 30],
+      maxShiftRatio: 0,
+      allowEdgeTruncation: false,
+      negativeRatio: 0,
+      backdrop: 'black',
+      randomizeSun: true,
+      psfBlurPx: 0,
+      strayLightProb: 0,
+      maxMotionBlurPx: 0,
+      noise: 'none',
+      exposureJitter: 0,
+    },
+  },
+  {
+    id: 'custom_sweep',
+    label: '自定义轨迹扫描',
+    sub: '24 张/款 · 可控姿态/距离',
+    patch: {
+      opticsMode: 'auto_fit',
+      strategy: 'custom_trajectory',
+      samplesPerModel: 24,
+      resolution: 1024,
+      colorMode: 'mono',
+      distanceRangeKm: [10, 30],
+      maxShiftRatio: 0,
+      allowEdgeTruncation: false,
+      negativeRatio: 0,
+      backdrop: 'black',
+      randomizeSun: false,
+      psfBlurPx: 0,
+      strayLightProb: 0,
+      maxMotionBlurPx: 0,
+      noise: 'none',
+      exposureJitter: 0,
+    },
+  },
+  {
+    id: 'yolo_pro',
+    label: 'YOLO 泛化检测',
+    sub: '40 张/款 · 混合域抗干扰',
+    patch: {
+      opticsMode: 'auto_fit',
+      strategy: 'fibonacci_sphere',
+      samplesPerModel: 40,
+      resolution: 1024,
+      colorMode: 'mono',
+      distanceRangeKm: [10, 30],
+      maxShiftRatio: 0.82,
+      allowEdgeTruncation: false,
+      negativeRatio: 0.08,
+      backdrop: 'mixed',
+      randomizeSun: true,
+      psfBlurPx: 0.3,
+      strayLightProb: 0.15,
+      maxMotionBlurPx: 0.8,
+      noise: 'low',
+      exposureJitter: 0.1,
+    },
+  },
+  {
+    id: 'speed_6dof',
+    label: '固定内参位姿',
+    sub: '60 张/款 · 恒定矩阵 K',
+    patch: {
+      opticsMode: 'physical_fixed',
+      focalLengthMm: 1200,
+      sensorSizeMm: 7.06,
+      strategy: 'fibonacci_sphere',
+      samplesPerModel: 60,
+      resolution: 1024,
+      colorMode: 'mono',
+      distanceRangeKm: [10, 30],
+      maxShiftRatio: 0.45,
+      allowEdgeTruncation: false,
+      negativeRatio: 0,
+      backdrop: 'black',
+      randomizeSun: true,
+      psfBlurPx: 0,
+      strayLightProb: 0,
+      maxMotionBlurPx: 0,
+      noise: 'none',
+      exposureJitter: 0,
+    },
+  },
+];
+
+const INITIAL_SAT_QUAT = { W: 1, X: 0, Y: 0, Z: 0 };
+const INITIAL_CAM_QUAT = { W: 0.5, X: 0.5, Y: -0.5, Z: 0.5 };
+const INITIAL_SIX_ANGLES = computeSixSphericalAngles(INITIAL_SAT_QUAT, INITIAL_CAM_QUAT);
+
+function revokeSampleUrls(sample: CapturedSample) {
+  const urls = new Set<string>();
+  if (sample.imageUrl) urls.add(sample.imageUrl);
+  if (sample.cleanUrl) urls.add(sample.cleanUrl);
+  if (sample.noisyUrl) urls.add(sample.noisyUrl);
+  if (sample.thumbUrl) urls.add(sample.thumbUrl);
+  if (sample.maskUrl) urls.add(sample.maskUrl);
+  for (const u of urls) {
+    URL.revokeObjectURL(u);
+  }
+}
+
+type BoundDirHandle = Parameters<typeof writeDatasetToDirectory>[0] & { name?: string };
+
+export default function App() {
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredThemeMode());
+  const [effectiveTheme, setEffectiveTheme] = useState<'light' | 'dark'>(() =>
+    resolveEffectiveTheme(readStoredThemeMode()),
+  );
+
+  const [catalog, setCatalog] = useState<SatelliteModel[]>([]);
+  const [activeModelId, setActiveModelId] = useState<string | null>(null);
+  const [checkedModelIds, setCheckedModelIds] = useState<Set<string>>(new Set());
+  const [searchQuery, setSearchQuery] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
+
+  const [workspaceTab, setWorkspaceTab] = useState<'viewfinder' | 'gallery' | 'analytics'>(
+    'viewfinder',
+  );
+  const [rightTab, setRightTab] = useState<'batch' | 'manual'>('batch');
+  const [activeRecipeId, setActiveRecipeId] = useState<string>('pose_benchmark');
+
+  const [exportStructureMode, setExportStructureMode] =
+    useState<ExportStructureMode>('concise');
+  const [boundDirHandle, setBoundDirHandle] = useState<BoundDirHandle | null>(null);
+  const [extraNoiseTiers, setExtraNoiseTiers] = useState<
+    Record<Exclude<NoisePreset, 'none'>, boolean>
+  >({
+    low: false,
+    medium: false,
+    high: false,
+  });
+  const [isReNoising, setIsReNoising] = useState(false);
+
+  const [isRecordingTrajectory, setIsRecordingTrajectory] = useState(false);
+  const [isPreviewingTrajectory, setIsPreviewingTrajectory] = useState(false);
+  const [trajectoryProgress, setTrajectoryProgress] = useState(0);
+
+  const [manual, setManual] = useState<ManualCameraState>({
+    opticsMode: 'auto_fit',
+    focalLengthMm: 1200,
+    sensorSizeMm: 7.06,
+    eulerDeg: [22, -36, 8],
+    distanceKm: 20,
+    shiftX: 0,
+    shiftY: 0,
+    sunAzimuthDeg: 42,
+    sunElevationDeg: 28,
+    sunIntensity: 3.2,
+    backdrop: 'black',
+    colorMode: 'mono',
+    resolution: 1024,
+    psfBlurPx: 0,
+    motionBlurPx: 0,
+    motionBlurAngleDeg: 25,
+    strayLight: 0,
+    noise: 'none',
+    includeMask: true,
+    payloadMountEulerDeg: [0, 0, 0],
+  });
+  const [backdropSeed, setBackdropSeed] = useState(202611);
+
+  const [batchConfig, setBatchConfig] = useState<BatchSynthConfig>({
+    opticsMode: 'auto_fit',
+    focalLengthMm: 1200,
+    sensorSizeMm: 7.06,
+    strategy: 'fibonacci_sphere',
+    samplesPerModel: 20,
+    resolution: 1024,
+    colorMode: 'mono',
+    imageFormat: 'png',
+    includeMasks: true,
+    distanceRangeKm: [10, 30],
+    trajectoryWaypoints: DEFAULT_TRAJECTORY_WAYPOINTS,
+    maxShiftRatio: 0,
+    allowEdgeTruncation: false,
+    negativeRatio: 0,
+    randomizeSun: true,
+    sunElevationRange: [-40, 65],
+    sunIntensityRange: [2.0, 4.4],
+    backdrop: 'black',
+    psfBlurPx: 0,
+    maxMotionBlurPx: 0,
+    strayLightProb: 0,
+    noise: 'none',
+    exposureJitter: 0,
+    trainSplitRatio: 0.8,
+    seed: 42,
+    payloadMountEulerDeg: [0, 0, 0],
+  });
+
+  const [samples, setSamples] = useState<CapturedSample[]>([]);
+  const [inspectingId, setInspectingId] = useState<string | null>(null);
+  const [galleryClassFilter, setGalleryClassFilter] = useState<string>('all');
+  const [gallerySplitFilter, setGallerySplitFilter] = useState<'all' | 'train' | 'val'>('all');
+  const [galleryBackdropFilter, setGalleryBackdropFilter] = useState<string>('all');
+  const [galleryShowBBox, setGalleryShowBBox] = useState(true);
+  const [galleryShowRotOBB, setGalleryShowRotOBB] = useState(false);
+  const [galleryShowSeg, setGalleryShowSeg] = useState(false);
+  const [galleryShowOBB, setGalleryShowOBB] = useState(false);
+
+  const [telemetry, setTelemetry] = useState<LiveTelemetry>({
+    bbox: null,
+    obb: null,
+    keypoints: [],
+    viewDirectionBody: [0, 0, 1],
+    satQuatWXYZ: INITIAL_SAT_QUAT,
+    camQuatWXYZ: INITIAL_CAM_QUAT,
+    sixAngles: INITIAL_SIX_ANGLES,
+    solarPhaseDeg: 48,
+    fovDeg: 0.4,
+    vertexCount: 0,
+    triangleCount: 0,
+    dimensionsM: [0, 0, 0],
+  });
+
+  const [isCapturing, setIsCapturing] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<BatchProgressInfo | null>(null);
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [isExporting, setIsExporting] = useState(false);
+
+  const engineRef = useRef<OrbitalCaptureEngine | null>(null);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const mainStageRef = useRef<HTMLElement>(null);
+  const toastRef = useRef<HTMLDivElement>(null);
+  const rightTabsRef = useRef<HTMLDivElement>(null);
+  const confirmClearDialogRef = useRef<HTMLDialogElement>(null);
+
+  useRovingFocusGroupFallback(rightTabsRef, {
+    selector: '[role="tab"]',
+    wrap: true,
+    activateOnFocus: true,
+  });
+
+  // Sync theme mode with `<meta name="color-scheme">`, OS media query, and cross-tab `storage`
+  useEffect(() => {
+    applyThemeMode(themeMode);
+    setEffectiveTheme(resolveEffectiveTheme(themeMode));
+
+    const mq = window.matchMedia?.('(prefers-color-scheme: dark)');
+    const onMqChange = () => {
+      if (themeMode === 'system') {
+        setEffectiveTheme(resolveEffectiveTheme('system'));
+      }
+    };
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === THEME_STORAGE_KEY) {
+        const next = readStoredThemeMode();
+        setThemeMode(next);
+        applyThemeMode(next);
+        setEffectiveTheme(resolveEffectiveTheme(next));
+      }
+    };
+
+    mq?.addEventListener?.('change', onMqChange);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      mq?.removeEventListener?.('change', onMqChange);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [themeMode]);
+
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    window.setTimeout(() => {
+      setToastMessage((prev) => (prev === msg ? null : prev));
+    }, 3400);
+  }, []);
+
+  // Promote toast notifications into the browser top layer via native `popover="manual"`
+  useEffect(() => {
+    const el = toastRef.current as
+      | (HTMLDivElement & { showPopover?: () => void; hidePopover?: () => void })
+      | null;
+    if (!el) return;
+    try {
+      if (toastMessage) {
+        el.showPopover?.();
+      } else {
+        el.hidePopover?.();
+      }
+    } catch {
+      // Ignore if already in target popover state
+    }
+  }, [toastMessage]);
+
+  const switchWorkspace = useCallback(
+    (next: 'viewfinder' | 'gallery' | 'analytics') => {
+      if (next === workspaceTab) return;
+      if (next !== 'viewfinder') {
+        setIsRecordingTrajectory(false);
+        setIsPreviewingTrajectory(false);
+      }
+      runViewTransition(() => setWorkspaceTab(next), mainStageRef.current);
+    },
+    [workspaceTab],
+  );
+
+  useEffect(() => {
+    engineRef.current = new OrbitalCaptureEngine();
+    return () => {
+      batchAbortRef.current?.abort();
+      engineRef.current?.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    fetch('./catalog.json')
+      .then((r) => r.json())
+      .then((items: SatelliteModel[]) => {
+        setCatalog(items);
+        if (items.length > 0) {
+          const defaultModel = items.find((m) => m.id === 'hubble') ?? items[0];
+          setActiveModelId(defaultModel.id);
+          setCheckedModelIds(new Set<string>([defaultModel.id]));
+        }
+      })
+      .catch((err) => {
+        showToast(`加载模型目录失败: ${err instanceof Error ? err.message : String(err)}`);
+      });
+  }, [showToast]);
+
+  // Live 3D Trajectory Preview playback loop
+  useEffect(() => {
+    if (!isPreviewingTrajectory) return;
+    let raf = 0;
+    let last = performance.now();
+    let curT = trajectoryProgress >= 0.99 ? 0 : trajectoryProgress;
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.08, (now - last) / 1000);
+      last = now;
+      curT += dt * 0.24; // ~4.2 sec full sweep
+      if (curT >= 1) {
+        curT = 1;
+        setTrajectoryProgress(1);
+        const pose = interpolateTrajectoryWaypoints(batchConfig.trajectoryWaypoints, 1);
+        setManual((prev) => ({
+          ...prev,
+          eulerDeg: pose.eulerDeg,
+          distanceKm: pose.distanceKm,
+          shiftX: pose.shiftX,
+          shiftY: pose.shiftY,
+        }));
+        setIsPreviewingTrajectory(false);
+        return;
+      }
+      setTrajectoryProgress(Number(curT.toFixed(3)));
+      const pose = interpolateTrajectoryWaypoints(batchConfig.trajectoryWaypoints, curT);
+      setManual((prev) => ({
+        ...prev,
+        eulerDeg: pose.eulerDeg,
+        distanceKm: pose.distanceKm,
+        shiftX: pose.shiftX,
+        shiftY: pose.shiftY,
+      }));
+      raf = requestAnimationFrame(tick);
+    };
+
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [isPreviewingTrajectory, batchConfig.trajectoryWaypoints]);
+
+  const activeModel = useMemo(
+    () => catalog.find((m) => m.id === activeModelId) ?? null,
+    [catalog, activeModelId],
+  );
+
+  const configCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: catalog.length };
+    for (const m of catalog) {
+      counts[m.configuration] = (counts[m.configuration] ?? 0) + 1;
+    }
+    return counts;
+  }, [catalog]);
+
+  const filteredCatalog = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return catalog.filter((m) => {
+      if (categoryFilter !== 'all' && m.configuration !== categoryFilter) return false;
+      if (!q) return true;
+      return m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q);
+    });
+  }, [catalog, searchQuery, categoryFilter]);
+
+  const sampleCountByModel = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const s of samples) {
+      counts.set(s.modelId, (counts.get(s.modelId) ?? 0) + 1);
+    }
+    return counts;
+  }, [samples]);
+
+  const splitPlan = useMemo(() => {
+    if (samples.length === 0) {
+      return {
+        classes: [],
+        classIndexByModelId: new Map<string, number>(),
+        trainSamples: [],
+        valSamples: [],
+      };
+    }
+    return planDatasetSplit(samples, batchConfig.trainSplitRatio);
+  }, [samples, batchConfig.trainSplitRatio]);
+
+  const valIdSet = useMemo(
+    () => new Set(splitPlan.valSamples.map((s) => s.id)),
+    [splitPlan.valSamples],
+  );
+
+  const sphereCoveragePct = useMemo(
+    () => computeSphereCoveragePct(samples, activeModelId),
+    [samples, activeModelId],
+  );
+
+  const handleManualChange = useCallback((patch: Partial<ManualCameraState>) => {
+    setManual((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleRecordWaypoint = useCallback(
+    (
+      eulerDeg: [number, number, number],
+      distanceKm: number,
+      shiftX: number,
+      shiftY: number,
+    ) => {
+      setBatchConfig((prev) => {
+        const nextWp: TrajectoryWaypoint = {
+          id: `rec_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          eulerDeg: [...eulerDeg],
+          distanceKm,
+          shiftX,
+          shiftY,
+        };
+        const list =
+          prev.trajectoryWaypoints.length <= 48
+            ? [...prev.trajectoryWaypoints, nextWp]
+            : [...prev.trajectoryWaypoints.slice(1), nextWp];
+        return {
+          ...prev,
+          strategy: 'custom_trajectory',
+          trajectoryWaypoints: list,
+        };
+      });
+    },
+    [],
+  );
+
+  const handleScrubTrajectory = useCallback(
+    (tNorm: number) => {
+      setIsPreviewingTrajectory(false);
+      setTrajectoryProgress(tNorm);
+      const pose = interpolateTrajectoryWaypoints(batchConfig.trajectoryWaypoints, tNorm);
+      setManual((prev) => ({
+        ...prev,
+        eulerDeg: pose.eulerDeg,
+        distanceKm: pose.distanceKm,
+        shiftX: pose.shiftX,
+        shiftY: pose.shiftY,
+      }));
+    },
+    [batchConfig.trajectoryWaypoints],
+  );
+
+  const handleRandomizeFrame = useCallback(() => {
+    const rng = new SeededRandom(Date.now() ^ Math.floor(Math.random() * 1e9));
+    const q = sampleUniformQuaternion(rng);
+    const euler = new THREE.Euler().setFromQuaternion(new THREE.Quaternion(...q), 'XYZ');
+    setBackdropSeed(rng.int(1, 999999));
+    setManual((prev) => ({
+      ...prev,
+      eulerDeg: [
+        Number(THREE.MathUtils.radToDeg(euler.x).toFixed(1)),
+        Number(THREE.MathUtils.radToDeg(euler.y).toFixed(1)),
+        Number(THREE.MathUtils.radToDeg(euler.z).toFixed(1)),
+      ],
+      distanceKm: Number(rng.range(10, 30).toFixed(1)),
+      shiftX: 0,
+      shiftY: 0,
+      sunAzimuthDeg: Number(rng.range(-175, 175).toFixed(1)),
+      sunElevationDeg: Number(rng.range(-35, 65).toFixed(1)),
+    }));
+  }, []);
+
+  const handleShutter = useCallback(async () => {
+    if (!activeModel || !engineRef.current || isCapturing || batchProgress) return;
+    setIsCapturing(true);
+    try {
+      const eulerRad = new THREE.Euler(
+        THREE.MathUtils.degToRad(manual.eulerDeg[0]),
+        THREE.MathUtils.degToRad(manual.eulerDeg[1]),
+        THREE.MathUtils.degToRad(manual.eulerDeg[2]),
+        'XYZ',
+      );
+      const q = new THREE.Quaternion().setFromEuler(eulerRad);
+      const sample = await engineRef.current.captureFrame({
+        model: activeModel,
+        index: samples.length + 1,
+        opticsMode: manual.opticsMode,
+        focalLengthMm: manual.focalLengthMm,
+        sensorSizeMm: manual.sensorSizeMm,
+        allowEdgeTruncation: false,
+        quaternionXYZW: [q.x, q.y, q.z, q.w],
+        distanceKm: manual.distanceKm,
+        shiftX: manual.shiftX,
+        shiftY: manual.shiftY,
+        sunAzimuthDeg: manual.sunAzimuthDeg,
+        sunElevationDeg: manual.sunElevationDeg,
+        sunIntensity: manual.sunIntensity,
+        backdrop: manual.backdrop,
+        colorMode: manual.colorMode,
+        resolution: manual.resolution,
+        imageFormat: batchConfig.imageFormat,
+        psfBlurPx: manual.psfBlurPx,
+        motionBlurPx: manual.motionBlurPx,
+        motionBlurAngleDeg: manual.motionBlurAngleDeg,
+        strayLight: manual.strayLight,
+        noise: manual.noise,
+        exposureScale: 1,
+        includeMask: manual.includeMask,
+        payloadMountEulerDeg: manual.payloadMountEulerDeg,
+        seed: backdropSeed,
+        source: 'shutter',
+      });
+      setSamples((prev) => [sample, ...prev]);
+      showToast(`已抓拍 #${sample.index} · ${activeModel.name}`);
+    } catch (err) {
+      showToast(`抓拍失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsCapturing(false);
+    }
+  }, [
+    activeModel,
+    isCapturing,
+    batchProgress,
+    manual,
+    samples.length,
+    batchConfig.imageFormat,
+    backdropSeed,
+    showToast,
+  ]);
+
+  const checkedModels = useMemo(
+    () => catalog.filter((m) => checkedModelIds.has(m.id)),
+    [catalog, checkedModelIds],
+  );
+
+  const runBatchWithConfig = useCallback(
+    async (effectiveConfig: BatchSynthConfig) => {
+      if (!engineRef.current || batchProgress) return;
+      setIsRecordingTrajectory(false);
+      setIsPreviewingTrajectory(false);
+      const targets =
+        checkedModels.length > 0 ? checkedModels : activeModel ? [activeModel] : [];
+      if (targets.length === 0) {
+        showToast('请先在左侧选择至少 1 款卫星');
+        return;
+      }
+
+      const abort = new AbortController();
+      batchAbortRef.current = abort;
+      const posExpected = targets.length * effectiveConfig.samplesPerModel;
+      const negExpected = Math.round(
+        posExpected * Math.max(0, Math.min(0.3, effectiveConfig.negativeRatio ?? 0)),
+      );
+      const totalExpected = posExpected + negExpected;
+
+      setBatchProgress({
+        completed: 0,
+        total: totalExpected,
+        currentModelName: targets[0].name,
+        samplesPerSec: 0,
+      });
+
+      try {
+        await engineRef.current.runBatchSynthesis(
+          targets,
+          effectiveConfig,
+          samples.length,
+          abort.signal,
+          (newBatch) => {
+            const reversed = [...newBatch].reverse();
+            setSamples((prev) => [...reversed, ...prev]);
+          },
+          (progress) => {
+            setBatchProgress(progress);
+          },
+        );
+        if (!abort.signal.aborted) {
+          showToast(`合成完成 · 新增 ${totalExpected} 张样本`);
+        } else {
+          showToast('已停止合成，已生成样本已保留');
+        }
+      } catch (err) {
+        showToast(`合成异常: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        batchAbortRef.current = null;
+        setBatchProgress(null);
+      }
+    },
+    [batchProgress, checkedModels, activeModel, samples.length, showToast],
+  );
+
+  const handleStartBatch = useCallback(() => {
+    void runBatchWithConfig(batchConfig);
+  }, [runBatchWithConfig, batchConfig]);
+
+  const handleAutoSupplement = useCallback(() => {
+    const balancedConfig: BatchSynthConfig = {
+      ...batchConfig,
+      strategy: 'fibonacci_sphere',
+      samplesPerModel: Math.max(8, batchConfig.samplesPerModel),
+      distanceRangeKm: [10, 30],
+      maxShiftRatio: 0.85,
+      allowEdgeTruncation: false,
+      negativeRatio: 0.08,
+      randomizeSun: true,
+      backdrop: 'mixed',
+      strayLightProb: 0.18,
+      seed: batchConfig.seed + samples.length + 7,
+    };
+    setBatchConfig(balancedConfig);
+    void runBatchWithConfig(balancedConfig);
+  }, [batchConfig, samples.length, runBatchWithConfig]);
+
+  const handleStopBatch = useCallback(() => {
+    batchAbortRef.current?.abort();
+  }, []);
+
+  /**
+   * Decoupled Clean/Noisy Switcher (Phase 2 Priority 4):
+   * Re-applies noise to all existing samples directly from `cleanBytes` without 3D re-rendering.
+   */
+  const handleSwitchDatasetNoise = useCallback(
+    async (targetNoise: NoisePreset) => {
+      if (isReNoising || Boolean(batchProgress)) return;
+      setBatchConfig((p) => ({ ...p, noise: targetNoise }));
+      setManual((p) => ({ ...p, noise: targetNoise }));
+      if (samples.length === 0) return;
+
+      setIsReNoising(true);
+      try {
+        const updated = await regenerateSamplesNoise(samples, targetNoise);
+        setSamples(updated);
+        const label =
+          targetNoise === 'none'
+            ? '无噪（导出将不包含噪声图）'
+            : targetNoise === 'low'
+              ? '轻度噪声'
+              : targetNoise === 'medium'
+                ? '中度噪声'
+                : '强噪';
+        showToast(`已复用干净原图完成 ${updated.length} 张样本切换：${label}`);
+      } catch (err) {
+        showToast(`噪声切换失败: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setIsReNoising(false);
+      }
+    },
+    [isReNoising, batchProgress, samples, showToast],
+  );
+
+  const handleImportGlb = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const baseName = file.name.replace(/\.(glb|gltf)$/i, '');
+      const cleanId =
+        'custom_' +
+        baseName
+          .toLowerCase()
+          .replace(/[^a-z0-9_]+/g, '_')
+          .replace(/^_+|_+$/g, '') +
+        '_' +
+        Math.floor(Math.random() * 1000);
+      const url = URL.createObjectURL(file);
+      const customModel: SatelliteModel = {
+        id: cleanId,
+        name: baseName,
+        configuration: 'custom',
+        radius_m: 6,
+        preview_url: url,
+        isCustom: true,
+      };
+      setCatalog((prev) => [customModel, ...prev]);
+      setActiveModelId(customModel.id);
+      setCheckedModelIds((prev) => new Set(prev).add(customModel.id));
+      showToast(`已导入模型: ${file.name}`);
+      e.target.value = '';
+    },
+    [showToast],
+  );
+
+  const handleDeleteSample = useCallback((id: string) => {
+    setSamples((prev) => {
+      const target = prev.find((s) => s.id === id);
+      if (target) revokeSampleUrls(target);
+      return prev.filter((s) => s.id !== id);
+    });
+  }, []);
+
+  const closePopoverById = (id: string) => {
+    const el = document.getElementById(id) as
+      | (HTMLElement & { hidePopover?: () => void })
+      | null;
+    el?.hidePopover?.();
+  };
+
+  const openConfirmClearDialog = useCallback(() => {
+    closePopoverById('header-export-pop');
+    if (samples.length === 0) return;
+    const dialog = confirmClearDialogRef.current;
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+    }
+  }, [samples.length]);
+
+  const handleConfirmClearClose = useCallback(() => {
+    const dialog = confirmClearDialogRef.current;
+    if (!dialog) return;
+    const outcome = dialog.returnValue;
+    dialog.returnValue = '';
+    if (outcome === 'confirm') {
+      for (const s of samples) revokeSampleUrls(s);
+      setSamples([]);
+      setInspectingId(null);
+      showToast('已清空当前数据集');
+    }
+  }, [samples, showToast]);
+
+  const buildExportFileTree = useCallback(async () => {
+    const ordered = [...samples].reverse();
+    if (exportStructureMode === 'multitask') {
+      return buildDatasetFiles(ordered, batchConfig.trainSplitRatio);
+    }
+
+    const selectedTiers = (['low', 'medium', 'high'] as const).filter(
+      (t) => extraNoiseTiers[t],
+    );
+    const extraNoisePacks: Partial<Record<Exclude<NoisePreset, 'none'>, FileData[]>> = {};
+
+    if (selectedTiers.length > 0) {
+      for (const tier of selectedTiers) {
+        const list: FileData[] = [];
+        for (const s of ordered) {
+          if (s.noisePreset === tier && s.noisyBlob) {
+            list.push(s.noisyBlob);
+          } else {
+            list.push(
+              await synthesizeNoisyBlobFromClean(
+                s.cleanBlob,
+                s.resolution,
+                s.colorMode,
+                tier,
+                s.imageFormat,
+                tierNoiseSeed(s.noiseSeed, tier),
+              ),
+            );
+          }
+        }
+        extraNoisePacks[tier] = list;
+      }
+    }
+
+    return buildConciseDatasetFiles(ordered, { extraNoisePacks });
+  }, [samples, exportStructureMode, batchConfig.trainSplitRatio, extraNoiseTiers]);
+
+  // Prominent Save Path Picker (Phase 2 Priority 5)
+  const handlePickSaveDirectory = useCallback(async () => {
+    const win = window as Window & {
+      showDirectoryPicker?: (opts?: { mode?: 'readwrite' }) => Promise<BoundDirHandle>;
+    };
+    if (!win.showDirectoryPicker) {
+      showToast('当前浏览器环境不支持本地文件夹选择，请使用「导出 ZIP」');
+      return null;
+    }
+    try {
+      const handle = await win.showDirectoryPicker({ mode: 'readwrite' });
+      setBoundDirHandle(handle);
+      showToast(`已绑定保存路径：${handle.name ?? '本地目录'}`);
+      return handle;
+    } catch (err) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        showToast(`选择保存路径失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      return null;
+    }
+  }, [showToast]);
+
+  const handleExportToBoundOrPickFolder = useCallback(async () => {
+    closePopoverById('header-export-pop');
+    if (samples.length === 0 || isExporting) return;
+    let targetHandle = boundDirHandle;
+    if (!targetHandle) {
+      targetHandle = await handlePickSaveDirectory();
+      if (!targetHandle) return;
+    }
+    setIsExporting(true);
+    try {
+      const files = await buildExportFileTree();
+      await writeDatasetToDirectory(targetHandle, files);
+      showToast(
+        `已写入 ${files.length} 个文件至「${targetHandle.name ?? '本地目录'}」(${
+          exportStructureMode === 'concise' ? '简洁结构' : '五合一结构'
+        })`,
+      );
+    } catch (err) {
+      showToast(`目录写入失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsExporting(false);
+    }
+  }, [
+    samples.length,
+    isExporting,
+    boundDirHandle,
+    handlePickSaveDirectory,
+    buildExportFileTree,
+    exportStructureMode,
+    showToast,
+  ]);
+
+  const handleExportIncrementalNoiseOnly = useCallback(async () => {
+    closePopoverById('header-export-pop');
+    if (samples.length === 0 || isExporting) return;
+    const selectedTiers = (['low', 'medium', 'high'] as const).filter(
+      (t) => extraNoiseTiers[t],
+    );
+    const tiersToExport: Exclude<NoisePreset, 'none'>[] =
+      selectedTiers.length > 0
+        ? [...selectedTiers]
+        : batchConfig.noise !== 'none'
+          ? [batchConfig.noise]
+          : ['low'];
+
+    let targetHandle = boundDirHandle;
+    if (!targetHandle) {
+      targetHandle = await handlePickSaveDirectory();
+      if (!targetHandle) return;
+    }
+
+    setIsExporting(true);
+    try {
+      const ordered = [...samples].reverse();
+      const allFiles = [];
+      for (const tier of tiersToExport) {
+        const blobList: FileData[] = [];
+        for (const s of ordered) {
+          if (s.noisePreset === tier && s.noisyBlob) {
+            blobList.push(s.noisyBlob);
+          } else {
+            blobList.push(
+              await synthesizeNoisyBlobFromClean(
+                s.cleanBlob,
+                s.resolution,
+                s.colorMode,
+                tier,
+                s.imageFormat,
+                tierNoiseSeed(s.noiseSeed, tier),
+              ),
+            );
+          }
+        }
+        allFiles.push(...buildIncrementalNoiseFiles(ordered, tier, blobList));
+      }
+      await writeDatasetToDirectory(targetHandle, allFiles);
+      showToast(
+        `已复用干净原图向「${targetHandle.name ?? '本地目录'}」增量写入 ${allFiles.length} 张噪声图`,
+      );
+    } catch (err) {
+      showToast(`增量噪声写入失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsExporting(false);
+    }
+  }, [
+    samples,
+    isExporting,
+    extraNoiseTiers,
+    batchConfig.noise,
+    boundDirHandle,
+    handlePickSaveDirectory,
+    showToast,
+  ]);
+
+  const handleExportZip = useCallback(async () => {
+    closePopoverById('header-export-pop');
+    if (samples.length === 0 || isExporting) return;
+    setIsExporting(true);
+    try {
+      const files = await buildExportFileTree();
+      const blob = await buildZipInBackground(files);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      const suffix = exportStructureMode === 'concise' ? 'concise' : 'multitask';
+      a.href = url;
+      a.download = `OrbitalLens_${suffix}_${stamp}_${samples.length}imgs.zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 8000);
+      showToast(
+        `已导出 ZIP (${samples.length} 张 · ${
+          exportStructureMode === 'concise' ? '简洁目录结构' : '五合一多任务'
+        })`,
+      );
+    } catch (err) {
+      showToast(`导出失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsExporting(false);
+    }
+  }, [samples.length, isExporting, buildExportFileTree, exportStructureMode, showToast]);
+
+  const toggleCheckedModel = (id: string) => {
+    setCheckedModelIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const gallerySamples = useMemo(() => {
+    return samples.filter((s) => {
+      if (galleryClassFilter !== 'all' && s.modelId !== galleryClassFilter) return false;
+      if (galleryBackdropFilter !== 'all' && s.backdropUsed !== galleryBackdropFilter)
+        return false;
+      if (gallerySplitFilter === 'val' && !valIdSet.has(s.id)) return false;
+      if (gallerySplitFilter === 'train' && valIdSet.has(s.id)) return false;
+      return true;
+    });
+  }, [samples, galleryClassFilter, galleryBackdropFilter, gallerySplitFilter, valIdSet]);
+
+  const inspectingSample = useMemo(
+    () => samples.find((s) => s.id === inspectingId) ?? null,
+    [samples, inspectingId],
+  );
+
+  const navigateInspector = useCallback(
+    (delta: -1 | 1) => {
+      const pool = workspaceTab === 'gallery' ? gallerySamples : samples;
+      if (!inspectingId || pool.length === 0) return;
+      const idx = pool.findIndex((s) => s.id === inspectingId);
+      if (idx < 0) return;
+      const nextIdx = (idx + delta + pool.length) % pool.length;
+      setInspectingId(pool[nextIdx].id);
+    },
+    [inspectingId, workspaceTab, gallerySamples, samples],
+  );
+
+  const activeClassIndex = activeModel
+    ? (splitPlan.classIndexByModelId.get(activeModel.id) ?? 0)
+    : 0;
+
+  const targetModelCount = checkedModels.length || (activeModel ? 1 : 0);
+  const expectedPositiveCount = targetModelCount * batchConfig.samplesPerModel;
+  const expectedTotalCount =
+    expectedPositiveCount + Math.round(expectedPositiveCount * batchConfig.negativeRatio);
+
+  const activeSampleNoise: NoisePreset =
+    samples.length > 0 ? samples[0].noisePreset : batchConfig.noise;
+
+  return (
+    <div className="studio-app">
+      {/* Studio Header */}
+      <header className="studio-header">
+        <div className="brand-block">
+          <svg
+            className="brand-mark"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="9" stroke="currentColor" strokeWidth="1.75" />
+            <ellipse
+              cx="12"
+              cy="12"
+              rx="11"
+              ry="4.2"
+              transform="rotate(-24 12 12)"
+              stroke="currentColor"
+              strokeWidth="1.4"
+              opacity="0.7"
+            />
+            <circle cx="12" cy="12" r="2.5" fill="currentColor" />
+          </svg>
+          <h1>OrbitalLens</h1>
+        </div>
+
+        <nav className="workspace-switcher" aria-label="主视图">
+          <button
+            type="button"
+            className={`ws-tab ${workspaceTab === 'viewfinder' ? 'active' : ''}`}
+            onClick={() => switchWorkspace('viewfinder')}
+          >
+            取景
+          </button>
+          <button
+            type="button"
+            className={`ws-tab ${workspaceTab === 'gallery' ? 'active' : ''}`}
+            onClick={() => switchWorkspace('gallery')}
+          >
+            图库
+            {samples.length > 0 && <span className="ws-count mono">{samples.length}</span>}
+          </button>
+          <button
+            type="button"
+            className={`ws-tab ${workspaceTab === 'analytics' ? 'active' : ''}`}
+            onClick={() => switchWorkspace('analytics')}
+          >
+            诊断
+          </button>
+        </nav>
+
+        <div className="export-bar">
+          {/* Theme Switcher (`Light` default, `浅色 / 深色 / 系统`) */}
+          <div className="seg-group theme-seg" role="group" aria-label="界面主题切换">
+            {(
+              [
+                ['light', '浅色'],
+                ['dark', '深色'],
+                ['system', '系统'],
+              ] as const
+            ).map(([mode, label]) => (
+              <button
+                key={mode}
+                type="button"
+                className={`seg-btn ${themeMode === mode ? 'active' : ''}`}
+                aria-pressed={themeMode === mode}
+                onClick={() => setThemeMode(mode)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {/* Prominent Local Save Path Picker (Phase 2 Priority 5) */}
+          <button
+            type="button"
+            className={`btn-ghost-sm path-picker-btn ${boundDirHandle ? 'bound' : ''}`}
+            onClick={handlePickSaveDirectory}
+            title={
+              boundDirHandle
+                ? `当前保存路径：${boundDirHandle.name ?? '本地目录'}（点击可更换）`
+                : '选择本地数据集保存目录（直接落盘免解压）'
+            }
+          >
+            {boundDirHandle
+              ? `📁 路径: ${boundDirHandle.name ?? '已选目录'}`
+              : '📁 选择保存路径'}
+          </button>
+
+          <div className="split-btn-group">
+            <button
+              type="button"
+              className="btn-primary-sm split-main"
+              disabled={samples.length === 0 || isExporting || Boolean(batchProgress)}
+              onClick={boundDirHandle ? handleExportToBoundOrPickFolder : handleExportZip}
+            >
+              {boundDirHandle ? '写入该目录' : '导出 ZIP'}
+            </button>
+            <button
+              type="button"
+              className="btn-primary-sm split-caret anchor-header-export"
+              disabled={isExporting || Boolean(batchProgress)}
+              popoverTarget="header-export-pop"
+              aria-label="导出结构与更多数据集操作"
+              onPointerDown={(e) =>
+                syncPopoverFallbackPosition(e.currentTarget, 'header-export-pop')
+              }
+            >
+              ▾
+            </button>
+          </div>
+
+          <div
+            id="header-export-pop"
+            popover="auto"
+            className="mwg-popover pop-header-export"
+            data-align="right"
+          >
+            <div className="popover-section-title">导出目录结构</div>
+            <label className="popover-check">
+              <input
+                type="radio"
+                name="export_structure"
+                checked={exportStructureMode === 'concise'}
+                onChange={() => setExportStructureMode('concise')}
+              />
+              <span>简洁结构 (images / labels / poses)</span>
+            </label>
+            <label className="popover-check">
+              <input
+                type="radio"
+                name="export_structure"
+                checked={exportStructureMode === 'multitask'}
+                onChange={() => setExportStructureMode('multitask')}
+              />
+              <span>五合一多任务 (OBB / Seg / COCO)</span>
+            </label>
+
+            <div className="popover-divider" />
+            <div className="popover-section-title">复用原图 · 附加多档噪声包</div>
+            {(
+              [
+                ['low', '轻度噪声 (images_noisy_low)'],
+                ['medium', '中度噪声 (images_noisy_medium)'],
+                ['high', '强噪 (images_noisy_high)'],
+              ] as const
+            ).map(([tier, text]) => (
+              <label key={tier} className="popover-check">
+                <input
+                  type="checkbox"
+                  checked={extraNoiseTiers[tier]}
+                  onChange={(e) =>
+                    setExtraNoiseTiers((p) => ({ ...p, [tier]: e.target.checked }))
+                  }
+                />
+                <span>{text}</span>
+              </label>
+            ))}
+
+            <div className="popover-divider" />
+            <button
+              type="button"
+              className="popover-menu-item"
+              disabled={samples.length === 0 || isExporting}
+              onClick={handleExportToBoundOrPickFolder}
+            >
+              {boundDirHandle
+                ? `直接写入「${boundDirHandle.name ?? '已选目录'}」`
+                : '选择本地文件夹并直接写入…'}
+            </button>
+            <button
+              type="button"
+              className="popover-menu-item"
+              disabled={samples.length === 0 || isExporting}
+              onClick={handleExportIncrementalNoiseOnly}
+            >
+              仅增量写入噪声图像目录…
+            </button>
+            <button
+              type="button"
+              className="popover-menu-item"
+              disabled={samples.length === 0 || isExporting}
+              onClick={handleExportZip}
+            >
+              下载 ZIP 压缩包
+            </button>
+            <div className="popover-divider" />
+            <button
+              type="button"
+              className="popover-menu-item danger"
+              disabled={samples.length === 0}
+              onClick={openConfirmClearDialog}
+            >
+              清空当前数据集…
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Workstation */}
+      <div className={`studio-body ${workspaceTab !== 'viewfinder' ? 'full-stage' : ''}`}>
+        {/* Left Target Catalog Rail */}
+        {workspaceTab === 'viewfinder' && (
+          <aside className="catalog-rail" aria-label="卫星目标库">
+            <search className="rail-section-head" aria-label="搜索与构型筛选">
+              <div className="rail-search-row">
+                <input
+                  type="search"
+                  className="catalog-search"
+                  placeholder="搜索卫星型号…"
+                  aria-label="搜索卫星型号"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn-ghost-sm"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="导入本地 GLB / GLTF 模型"
+                >
+                  + 导入
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".glb,.gltf"
+                  style={{ display: 'none' }}
+                  onChange={handleImportGlb}
+                />
+              </div>
+
+              <div className="rail-filter-row">
+                <select
+                  className="auto-select"
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  aria-label="按构型筛选"
+                >
+                  {Object.entries(CONFIG_LABELS).map(([key, label]) => {
+                    const cnt = configCounts[key] ?? 0;
+                    if (key !== 'all' && cnt === 0) return null;
+                    return (
+                      <option key={key} value={key}>
+                        {label} ({cnt})
+                      </option>
+                    );
+                  })}
+                </select>
+
+                <div className="batch-select-links">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCheckedModelIds(new Set(filteredCatalog.map((m) => m.id)))
+                    }
+                  >
+                    全选
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCheckedModelIds(activeModelId ? new Set([activeModelId]) : new Set())
+                    }
+                  >
+                    仅当前
+                  </button>
+                </div>
+              </div>
+
+              {/* Quick 1-click Single-Panel / Double-Panel filter pills (Phase 2 Priority 2) */}
+              <div className="config-quick-pills">
+                {(
+                  [
+                    ['all', `全部 (${configCounts.all ?? 0})`],
+                    ['single_panel', `单帆板 (${configCounts.single_panel ?? 0})`],
+                    ['double_panel', `双帆板 (${configCounts.double_panel ?? 0})`],
+                  ] as const
+                ).map(([cfg, text]) => (
+                  <button
+                    key={cfg}
+                    type="button"
+                    className={`cfg-pill ${
+                      cfg === 'single_panel'
+                        ? 'single'
+                        : cfg === 'double_panel'
+                          ? 'double'
+                          : ''
+                    } ${categoryFilter === cfg ? 'active' : ''}`}
+                    onClick={() => setCategoryFilter(cfg)}
+                  >
+                    {text}
+                  </button>
+                ))}
+              </div>
+            </search>
+
+            <div className="catalog-list">
+              {filteredCatalog.map((m) => {
+                const isSelected = m.id === activeModelId;
+                const isChecked = checkedModelIds.has(m.id);
+                const capturedCount = sampleCountByModel.get(m.id) ?? 0;
+                return (
+                  <div
+                    key={m.id}
+                    className={`catalog-item ${isSelected ? 'selected' : ''}`}
+                    onClick={() => setActiveModelId(m.id)}
+                  >
+                    <label
+                      className="catalog-check-wrap"
+                      onClick={(e) => e.stopPropagation()}
+                      title="纳入批量合成"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        onChange={() => toggleCheckedModel(m.id)}
+                      />
+                    </label>
+                    <span className="catalog-item-name" title={m.name}>
+                      {m.name}
+                    </span>
+                    <span
+                      className={`config-tag ${
+                        m.configuration === 'single_panel'
+                          ? 'single'
+                          : m.configuration === 'double_panel'
+                            ? 'double'
+                            : ''
+                      }`}
+                    >
+                      {CONFIG_BADGE_SHORT[m.configuration] ?? m.configuration}
+                    </span>
+                    {capturedCount > 0 && (
+                      <span className="captured-count-badge mono">{capturedCount}</span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </aside>
+        )}
+
+        {/* Center Content-First Stage */}
+        <main ref={mainStageRef} tabIndex={-1} className="center-stage">
+          {batchProgress && workspaceTab !== 'viewfinder' && (
+            <div className="global-batch-bar">
+              <div className="global-batch-info">
+                <span className="vf-spinner" style={{ width: '13px', height: '13px' }} />
+                <span>
+                  {batchProgress.currentModelName} ({batchProgress.completed}/{batchProgress.total})
+                </span>
+                <span className="mono">{batchProgress.samplesPerSec}/s</span>
+              </div>
+              <div className="global-batch-track">
+                <div
+                  className="progress-fill"
+                  style={{
+                    width: `${Math.round((batchProgress.completed / Math.max(1, batchProgress.total)) * 100)}%`,
+                  }}
+                />
+              </div>
+              <button type="button" className="btn-danger-ghost" onClick={handleStopBatch}>
+                停止
+              </button>
+            </div>
+          )}
+
+          {/* Persistent WebGL Viewfinder (rAF pauses automatically when hidden) */}
+          <div
+            className="stage-viewfinder-pane"
+            hidden={workspaceTab !== 'viewfinder'}
+          >
+            <OpticalViewfinder
+              model={activeModel}
+              classIndex={activeClassIndex}
+              manual={manual}
+              backdropSeed={backdropSeed}
+              isActive={workspaceTab === 'viewfinder'}
+              isCapturing={isCapturing}
+              isBatchRunning={Boolean(batchProgress)}
+              isRecordingTrajectory={isRecordingTrajectory}
+              recordedWaypointCount={batchConfig.trajectoryWaypoints.length}
+              onRecordWaypoint={handleRecordWaypoint}
+              onManualChange={handleManualChange}
+              onShutter={handleShutter}
+              onRandomizeFrame={handleRandomizeFrame}
+              onTelemetry={setTelemetry}
+            />
+          </div>
+
+          {workspaceTab === 'viewfinder' && samples.length > 0 && (
+            <div className="filmstrip-pane">
+              <div className="filmstrip-scroll">
+                {samples.slice(0, 36).map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    className="film-thumb"
+                    onClick={() => setInspectingId(s.id)}
+                    title={`#${s.index} ${s.modelName}`}
+                  >
+                    <img src={s.thumbUrl} alt={s.modelName} loading="lazy" />
+                    {!s.isNegative && (
+                      <svg
+                        className="thumb-svg"
+                        viewBox={`0 0 ${s.resolution} ${s.resolution}`}
+                        preserveAspectRatio="none"
+                      >
+                        <rect
+                          x={s.bbox.xmin}
+                          y={s.bbox.ymin}
+                          width={s.bbox.xmax - s.bbox.xmin}
+                          height={s.bbox.ymax - s.bbox.ymin}
+                          className="bbox-rect-mini"
+                        />
+                      </svg>
+                    )}
+                    <span className="film-thumb-tag mono">
+                      {s.isNegative ? 'NEG' : s.index}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                className="filmstrip-more-btn"
+                onClick={() => switchWorkspace('gallery')}
+              >
+                图库 ({samples.length}) →
+              </button>
+            </div>
+          )}
+
+          {workspaceTab === 'gallery' && (
+            <div className="gallery-workspace">
+              <div className="gallery-toolbar">
+                <search className="gallery-filters" aria-label="图库筛选">
+                  <select
+                    value={galleryClassFilter}
+                    onChange={(e) => setGalleryClassFilter(e.target.value)}
+                    className="auto-select"
+                    aria-label="类别筛选"
+                  >
+                    <option value="all">全部类别 ({samples.length})</option>
+                    {splitPlan.classes.map((c) => (
+                      <option key={c.modelId} value={c.modelId}>
+                        {c.id}: {c.name} ({sampleCountByModel.get(c.modelId) ?? 0})
+                      </option>
+                    ))}
+                    {(sampleCountByModel.get('bg_negative') ?? 0) > 0 && (
+                      <option value="bg_negative">
+                        纯背景负样本 ({sampleCountByModel.get('bg_negative')})
+                      </option>
+                    )}
+                  </select>
+
+                  <select
+                    value={gallerySplitFilter}
+                    onChange={(e) =>
+                      setGallerySplitFilter(e.target.value as 'all' | 'train' | 'val')
+                    }
+                    className="auto-select"
+                    aria-label="数据集划分筛选"
+                  >
+                    <option value="all">全部划分</option>
+                    <option value="train">Train ({splitPlan.trainSamples.length})</option>
+                    <option value="val">Val ({splitPlan.valSamples.length})</option>
+                  </select>
+
+                  <select
+                    value={galleryBackdropFilter}
+                    onChange={(e) => setGalleryBackdropFilter(e.target.value)}
+                    className="auto-select"
+                    aria-label="背景域筛选"
+                  >
+                    <option value="all">全部背景</option>
+                    <option value="black">纯净深空</option>
+                    <option value="starfield">深空星场</option>
+                    <option value="earth_limb">大气边缘</option>
+                    <option value="earth_nadir">低轨云海</option>
+                  </select>
+
+                  <button
+                    type="button"
+                    className="btn-ghost-sm anchor-gallery-layers"
+                    popoverTarget="gallery-layers-pop"
+                    onPointerDown={(e) =>
+                      syncPopoverFallbackPosition(e.currentTarget, 'gallery-layers-pop', 'left')
+                    }
+                  >
+                    标注层 ▾
+                  </button>
+                  <div
+                    id="gallery-layers-pop"
+                    popover="auto"
+                    className="mwg-popover pop-gallery-layers"
+                    data-align="left"
+                  >
+                    <label className="popover-check">
+                      <input
+                        type="checkbox"
+                        checked={galleryShowBBox}
+                        onChange={(e) => setGalleryShowBBox(e.target.checked)}
+                      />
+                      <span>2D 水平框</span>
+                    </label>
+                    <label className="popover-check">
+                      <input
+                        type="checkbox"
+                        checked={galleryShowRotOBB}
+                        onChange={(e) => setGalleryShowRotOBB(e.target.checked)}
+                      />
+                      <span>2D 旋转框 (OBB)</span>
+                    </label>
+                    <label className="popover-check">
+                      <input
+                        type="checkbox"
+                        checked={galleryShowSeg}
+                        onChange={(e) => setGalleryShowSeg(e.target.checked)}
+                      />
+                      <span>分割轮廓 (Seg)</span>
+                    </label>
+                    <label className="popover-check">
+                      <input
+                        type="checkbox"
+                        checked={galleryShowOBB}
+                        onChange={(e) => setGalleryShowOBB(e.target.checked)}
+                      />
+                      <span>3D 姿态盒</span>
+                    </label>
+                  </div>
+                </search>
+
+                <div className="gallery-toolbar-right">
+                  {samples.length > 0 && (
+                    <>
+                      <div className="seg-group" role="group" aria-label="复用原图切换噪声">
+                        {(
+                          [
+                            ['none', '无噪'],
+                            ['low', '轻噪'],
+                            ['medium', '中噪'],
+                            ['high', '强噪'],
+                          ] as const
+                        ).map(([np, lbl]) => (
+                          <button
+                            key={np}
+                            type="button"
+                            disabled={isReNoising}
+                            className={`seg-btn ${activeSampleNoise === np ? 'active' : ''}`}
+                            onClick={() => void handleSwitchDatasetNoise(np)}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-danger-ghost"
+                        onClick={openConfirmClearDialog}
+                      >
+                        清空
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {samples.length === 0 ? (
+                <div className="gallery-empty">
+                  <h3>暂无样本</h3>
+                  <div className="empty-actions">
+                    <button
+                      type="button"
+                      className="btn-secondary-pill"
+                      onClick={() => switchWorkspace('viewfinder')}
+                    >
+                      前往取景
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-primary-pill"
+                      disabled={Boolean(batchProgress)}
+                      onClick={handleStartBatch}
+                    >
+                      快速合成样本
+                    </button>
+                  </div>
+                </div>
+              ) : gallerySamples.length === 0 ? (
+                <div className="gallery-empty">
+                  <h3>无匹配样本</h3>
+                  <button
+                    type="button"
+                    className="btn-ghost-sm"
+                    onClick={() => {
+                      setGalleryClassFilter('all');
+                      setGallerySplitFilter('all');
+                      setGalleryBackdropFilter('all');
+                    }}
+                  >
+                    重置筛选
+                  </button>
+                </div>
+              ) : (
+                <div className="gallery-grid">
+                  {gallerySamples.map((s) => {
+                    const clsId = splitPlan.classIndexByModelId.get(s.modelId) ?? 0;
+                    const isVal = valIdSet.has(s.id);
+                    let segPointsStr = '';
+                    if (galleryShowSeg && s.segmentationNorm.length >= 6) {
+                      const pts: string[] = [];
+                      for (let i = 0; i < s.segmentationNorm.length; i += 2) {
+                        pts.push(
+                          `${(s.segmentationNorm[i] * s.resolution).toFixed(1)},${(s.segmentationNorm[i + 1] * s.resolution).toFixed(1)}`,
+                        );
+                      }
+                      segPointsStr = pts.join(' ');
+                    }
+                    return (
+                      <div
+                        key={s.id}
+                        className="gallery-card"
+                        tabIndex={0}
+                        onClick={() => setInspectingId(s.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setInspectingId(s.id);
+                          }
+                        }}
+                      >
+                        <div className="gallery-card-img">
+                          <img src={s.thumbUrl} alt={s.modelName} loading="lazy" />
+                          {!s.isNegative && (
+                            <svg
+                              className="thumb-svg"
+                              viewBox={`0 0 ${s.resolution} ${s.resolution}`}
+                              preserveAspectRatio="none"
+                            >
+                              {segPointsStr && (
+                                <polygon points={segPointsStr} className="seg-poly-mini" />
+                              )}
+                              {galleryShowOBB && s.keypoints.length === 9 && (
+                                <g className="hud-obb">
+                                  {OBB_EDGES.map(([a, b], idx) => (
+                                    <line
+                                      key={idx}
+                                      x1={s.keypoints[a].u}
+                                      y1={s.keypoints[a].v}
+                                      x2={s.keypoints[b].u}
+                                      y2={s.keypoints[b].v}
+                                      className="obb-edge"
+                                    />
+                                  ))}
+                                </g>
+                              )}
+                              {galleryShowRotOBB && (
+                                <polygon
+                                  points={s.obb.corners.map(([x, y]) => `${x},${y}`).join(' ')}
+                                  className="rot-obb-mini"
+                                />
+                              )}
+                              {galleryShowBBox && (
+                                <rect
+                                  x={s.bbox.xmin}
+                                  y={s.bbox.ymin}
+                                  width={s.bbox.xmax - s.bbox.xmin}
+                                  height={s.bbox.ymax - s.bbox.ymin}
+                                  className="bbox-rect-mini"
+                                />
+                              )}
+                            </svg>
+                          )}
+                          <span className={`split-badge ${isVal ? 'val' : 'train'}`}>
+                            {isVal ? 'VAL' : 'TRAIN'}
+                          </span>
+                          <button
+                            type="button"
+                            className="card-del-btn"
+                            aria-label="删除样本"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteSample(s.id);
+                            }}
+                          >
+                            ✕
+                          </button>
+                        </div>
+                        <div className="gallery-card-foot">
+                          <span className="card-model-name">
+                            {s.isNegative ? '纯背景负样本' : `${clsId}: ${s.modelId}`}
+                          </span>
+                          <span className="card-dist mono">
+                            {s.isNegative ? 'NEG' : `${s.pose.distanceKm.toFixed(1)} km`}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {workspaceTab === 'analytics' && (
+            <DatasetAnalyticsView
+              samples={samples}
+              splitPlan={splitPlan}
+              onGoCapture={() => switchWorkspace('viewfinder')}
+              onRunAutoSupplement={handleAutoSupplement}
+              isBatchRunning={Boolean(batchProgress)}
+              theme={effectiveTheme}
+            />
+          )}
+        </main>
+
+        {/* Progressive-Disclosure Right Panel */}
+        {workspaceTab === 'viewfinder' && (
+          <aside className="inspector-rail" aria-label="合成与光学参数">
+            <div
+              ref={rightTabsRef}
+              role="tablist"
+              aria-label="控制面板模式"
+              className="inspector-tabs"
+              {...({ focusgroup: 'tablist nomemory' } as Record<string, string>)}
+            >
+              <button
+                id="tab-batch"
+                type="button"
+                role="tab"
+                aria-selected={rightTab === 'batch'}
+                aria-controls="panel-batch"
+                className="insp-tab"
+                {...(rightTab === 'batch'
+                  ? ({ focusgroupstart: '' } as Record<string, string>)
+                  : {})}
+                onClick={() => setRightTab('batch')}
+              >
+                批量合成
+              </button>
+              <button
+                id="tab-manual"
+                type="button"
+                role="tab"
+                aria-selected={rightTab === 'manual'}
+                aria-controls="panel-manual"
+                className="insp-tab"
+                {...(rightTab === 'manual'
+                  ? ({ focusgroupstart: '' } as Record<string, string>)
+                  : {})}
+                onClick={() => setRightTab('manual')}
+              >
+                手动调参
+              </button>
+            </div>
+
+            <div
+              id={rightTab === 'batch' ? 'panel-batch' : 'panel-manual'}
+              role="tabpanel"
+              aria-labelledby={rightTab === 'batch' ? 'tab-batch' : 'tab-manual'}
+              className="inspector-scroll"
+            >
+              {rightTab === 'batch' ? (
+                <div className="control-stack">
+                  {/* 1. Scenario Presets */}
+                  <div className="recipe-grid">
+                    {DATASET_RECIPES.map((r) => (
+                      <button
+                        key={r.id}
+                        type="button"
+                        className={`recipe-card ${activeRecipeId === r.id ? 'active' : ''}`}
+                        onClick={() => {
+                          setActiveRecipeId(r.id);
+                          setBatchConfig((prev) => ({ ...prev, ...r.patch }));
+                          setManual((m) => ({
+                            ...m,
+                            ...(r.patch.noise !== undefined ? { noise: r.patch.noise } : {}),
+                            ...(r.patch.backdrop !== undefined
+                              ? {
+                                  backdrop:
+                                    r.patch.backdrop === 'mixed'
+                                      ? 'earth_limb'
+                                      : r.patch.backdrop,
+                                }
+                              : {}),
+                          }));
+                        }}
+                      >
+                        <strong>{r.label}</strong>
+                        <span>{r.sub}</span>
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* 2. Primary Count & Trigger Surface */}
+                  <div className="batch-action-card">
+                    <div className="field-row">
+                      <span>姿态采样模式</span>
+                      <select
+                        className="auto-select"
+                        value={batchConfig.strategy}
+                        onChange={(e) =>
+                          setBatchConfig((p) => ({
+                            ...p,
+                            strategy: e.target.value as SamplingStrategy,
+                          }))
+                        }
+                      >
+                        <option value="fibonacci_sphere">Fibonacci 球面均匀</option>
+                        <option value="custom_trajectory">自定义姿态/距离轨迹</option>
+                        <option value="flyby_sequence">随机交会连续轨迹</option>
+                        <option value="random_so3">SO(3) 全姿态随机</option>
+                      </select>
+                    </div>
+
+                    <div className="field-row">
+                      <span>每款采集张数</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={1000}
+                        className="num-input mono"
+                        value={batchConfig.samplesPerModel}
+                        onChange={(e) =>
+                          setBatchConfig((p) => ({
+                            ...p,
+                            samplesPerModel: Math.max(
+                              1,
+                              Math.min(1000, Number(e.target.value) || 1),
+                            ),
+                          }))
+                        }
+                      />
+                    </div>
+
+                    <div className="batch-scope-row">
+                      <span>
+                        已选 <strong className="mono">{targetModelCount}</strong> 款 · 预计{' '}
+                        <strong className="mono">{expectedTotalCount}</strong> 张
+                      </span>
+                      <div className="batch-select-links">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCheckedModelIds(new Set(catalog.map((m) => m.id)))
+                          }
+                        >
+                          全部{catalog.length}款
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCheckedModelIds(
+                              activeModelId ? new Set([activeModelId]) : new Set(),
+                            )
+                          }
+                        >
+                          仅当前
+                        </button>
+                      </div>
+                    </div>
+
+                    {batchProgress ? (
+                      <div className="batch-progress-box">
+                        <div className="progress-meta">
+                          <span>
+                            {batchProgress.currentModelName} ({batchProgress.completed}/
+                            {batchProgress.total})
+                          </span>
+                          <span className="mono">{batchProgress.samplesPerSec}/s</span>
+                        </div>
+                        <div className="progress-track">
+                          <div
+                            className="progress-fill"
+                            style={{
+                              width: `${Math.round((batchProgress.completed / Math.max(1, batchProgress.total)) * 100)}%`,
+                            }}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-stop-batch"
+                          onClick={handleStopBatch}
+                        >
+                          停止合成
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-run-batch"
+                        onClick={handleStartBatch}
+                      >
+                        开始合成 ({expectedTotalCount} 张)
+                      </button>
+                    )}
+                  </div>
+
+                  {/* 3. Controllable Trajectory & Sweep Studio (Phase 2 Priority 3) */}
+                  {batchConfig.strategy === 'custom_trajectory' && (
+                    <div className="trajectory-studio-card">
+                      <div className="traj-head">
+                        <strong>可控姿态与距离轨迹工作台</strong>
+                        <span className="mono">{batchConfig.trajectoryWaypoints.length} 节点</span>
+                      </div>
+
+                      <div className="traj-template-grid">
+                        {TRAJECTORY_TEMPLATES.map((tpl) => (
+                          <button
+                            key={tpl.id}
+                            type="button"
+                            className="traj-tpl-btn"
+                            onClick={() => {
+                              setIsRecordingTrajectory(false);
+                              setBatchConfig((p) => ({
+                                ...p,
+                                trajectoryWaypoints: tpl.waypoints.map((w) => ({
+                                  ...w,
+                                  eulerDeg: [...w.eulerDeg],
+                                })),
+                              }));
+                              const first = tpl.waypoints[0];
+                              handleManualChange({
+                                eulerDeg: [...first.eulerDeg],
+                                distanceKm: first.distanceKm,
+                                shiftX: first.shiftX ?? 0,
+                                shiftY: first.shiftY ?? 0,
+                              });
+                              setTrajectoryProgress(0);
+                            }}
+                          >
+                            {tpl.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="traj-record-row">
+                        <button
+                          type="button"
+                          className={`btn-ghost-sm ${isRecordingTrajectory ? 'rec-active' : ''}`}
+                          onClick={() => {
+                            if (!isRecordingTrajectory) {
+                              setIsPreviewingTrajectory(false);
+                              setBatchConfig((p) => ({
+                                ...p,
+                                trajectoryWaypoints: [
+                                  {
+                                    id: `rec_init_${Date.now()}`,
+                                    eulerDeg: [...manual.eulerDeg],
+                                    distanceKm: manual.distanceKm,
+                                    shiftX: manual.shiftX,
+                                    shiftY: manual.shiftY,
+                                  },
+                                ],
+                              }));
+                              setIsRecordingTrajectory(true);
+                              showToast('已开启视口轨迹录制：在取景器拖拽旋转或滚轮缩放即可采样');
+                            } else {
+                              setIsRecordingTrajectory(false);
+                              showToast(
+                                `轨迹录制完成，共记录 ${batchConfig.trajectoryWaypoints.length} 个关键节点`,
+                              );
+                            }
+                          }}
+                        >
+                          {isRecordingTrajectory ? '■ 停止录制' : '● 视口拖拽录制'}
+                        </button>
+
+                        <button
+                          type="button"
+                          className="btn-ghost-sm"
+                          disabled={batchConfig.trajectoryWaypoints.length < 2}
+                          onClick={() => {
+                            setIsRecordingTrajectory(false);
+                            setIsPreviewingTrajectory((v) => !v);
+                          }}
+                        >
+                          {isPreviewingTrajectory ? '⏸ 暂停预览' : '▶ 预览轨迹'}
+                        </button>
+                      </div>
+
+                      <div className="slider-block">
+                        <div className="field-row">
+                          <span>轨迹时间轴进度</span>
+                          <strong className="mono">{Math.round(trajectoryProgress * 100)}%</strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.01}
+                          value={trajectoryProgress}
+                          onChange={(e) => handleScrubTrajectory(Number(e.target.value))}
+                        />
+                      </div>
+
+                      <div className="traj-waypoint-list">
+                        {batchConfig.trajectoryWaypoints.map((wp, idx) => (
+                          <div key={wp.id} className="traj-wp-item">
+                            <div className="traj-wp-head">
+                              <span className="mono">#{idx + 1}</span>
+                              <div className="traj-wp-actions">
+                                <button
+                                  type="button"
+                                  className="traj-mini-btn"
+                                  title="取当前 3D 视口姿态与距离"
+                                  onClick={() =>
+                                    setBatchConfig((p) => {
+                                      const next = [...p.trajectoryWaypoints];
+                                      next[idx] = {
+                                        ...next[idx],
+                                        eulerDeg: [...manual.eulerDeg],
+                                        distanceKm: manual.distanceKm,
+                                        shiftX: manual.shiftX,
+                                        shiftY: manual.shiftY,
+                                      };
+                                      return { ...p, trajectoryWaypoints: next };
+                                    })
+                                  }
+                                >
+                                  ⌖ 取当前
+                                </button>
+                                {batchConfig.trajectoryWaypoints.length > 2 && (
+                                  <button
+                                    type="button"
+                                    className="traj-mini-btn danger"
+                                    title="移除该节点"
+                                    onClick={() =>
+                                      setBatchConfig((p) => ({
+                                        ...p,
+                                        trajectoryWaypoints: p.trajectoryWaypoints.filter(
+                                          (_, k) => k !== idx,
+                                        ),
+                                      }))
+                                    }
+                                  >
+                                    ✕
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <div className="traj-wp-inputs">
+                              {(['X', 'Y', 'Z'] as const).map((ax, aIdx) => (
+                                <label key={ax}>
+                                  <span>{ax}°</span>
+                                  <input
+                                    type="number"
+                                    step={5}
+                                    className="mono"
+                                    value={wp.eulerDeg[aIdx]}
+                                    onChange={(e) => {
+                                      const val = Number(e.target.value) || 0;
+                                      setBatchConfig((p) => {
+                                        const next = [...p.trajectoryWaypoints];
+                                        const nextEuler: [number, number, number] = [
+                                          ...next[idx].eulerDeg,
+                                        ];
+                                        nextEuler[aIdx] = val;
+                                        next[idx] = { ...next[idx], eulerDeg: nextEuler };
+                                        return { ...p, trajectoryWaypoints: next };
+                                      });
+                                    }}
+                                  />
+                                </label>
+                              ))}
+                              <label>
+                                <span>km</span>
+                                <input
+                                  type="number"
+                                  min={1}
+                                  max={150}
+                                  step={1}
+                                  className="mono"
+                                  value={wp.distanceKm}
+                                  onChange={(e) => {
+                                    const val = Math.max(1, Number(e.target.value) || 20);
+                                    setBatchConfig((p) => {
+                                      const next = [...p.trajectoryWaypoints];
+                                      next[idx] = { ...next[idx], distanceKm: val };
+                                      return { ...p, trajectoryWaypoints: next };
+                                    });
+                                  }}
+                                />
+                              </label>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <button
+                        type="button"
+                        className="btn-ghost-sm full-width"
+                        onClick={() =>
+                          setBatchConfig((p) => ({
+                            ...p,
+                            trajectoryWaypoints: [
+                              ...p.trajectoryWaypoints,
+                              {
+                                id: `wp_${Date.now()}`,
+                                eulerDeg: [...manual.eulerDeg],
+                                distanceKm: manual.distanceKm,
+                                shiftX: manual.shiftX,
+                                shiftY: manual.shiftY,
+                              },
+                            ],
+                          }))
+                        }
+                      >
+                        + 添加当前视口为轨迹节点
+                      </button>
+                    </div>
+                  )}
+
+                  {/* 4. Decoupled Clean & Noisy Instant Switcher (Phase 2 Priority 4) */}
+                  {samples.length > 0 && (
+                    <div className="decoupled-noise-card">
+                      <div className="field-row">
+                        <span>复用原图 · 实时噪声解耦</span>
+                        <span className="summary-meta">免重渲染</span>
+                      </div>
+                      <div className="seg-group full-seg">
+                        {(
+                          [
+                            ['none', '无噪'],
+                            ['low', '轻度'],
+                            ['medium', '中度'],
+                            ['high', '强噪'],
+                          ] as const
+                        ).map(([np, lbl]) => (
+                          <button
+                            key={np}
+                            type="button"
+                            disabled={isReNoising}
+                            className={`seg-btn ${activeSampleNoise === np ? 'active' : ''}`}
+                            onClick={() => void handleSwitchDatasetNoise(np)}
+                          >
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 5. Native <details> Progressive Disclosure for Advanced Controls */}
+                  <details className="mwg-accordion">
+                    <summary>
+                      <span>采样与相机光学</span>
+                      <span className="summary-meta">
+                        {STRATEGY_SHORT[batchConfig.strategy]} · {batchConfig.resolution}px
+                      </span>
+                    </summary>
+                    <div className="accordion-body">
+                      <div className="field-row">
+                        <span>镜头模式</span>
+                        <div className="seg-group">
+                          <button
+                            type="button"
+                            className={`seg-btn ${batchConfig.opticsMode === 'auto_fit' ? 'active' : ''}`}
+                            onClick={() =>
+                              setBatchConfig((p) => ({
+                                ...p,
+                                opticsMode: 'auto_fit' as OpticsMode,
+                              }))
+                            }
+                          >
+                            自适应
+                          </button>
+                          <button
+                            type="button"
+                            className={`seg-btn ${batchConfig.opticsMode === 'physical_fixed' ? 'active' : ''}`}
+                            onClick={() =>
+                              setBatchConfig((p) => ({
+                                ...p,
+                                opticsMode: 'physical_fixed' as OpticsMode,
+                              }))
+                            }
+                          >
+                            固定镜头
+                          </button>
+                        </div>
+                      </div>
+
+                      {batchConfig.opticsMode === 'physical_fixed' && (
+                        <div className="field-row">
+                          <span>焦距 / 靶面 (mm)</span>
+                          <div className="dual-num">
+                            <input
+                              type="number"
+                              min={10}
+                              max={5000}
+                              className="num-input mono"
+                              value={batchConfig.focalLengthMm}
+                              onChange={(e) =>
+                                setBatchConfig((p) => ({
+                                  ...p,
+                                  focalLengthMm: Math.max(10, Number(e.target.value) || 1200),
+                                }))
+                              }
+                            />
+                            <span>/</span>
+                            <input
+                              type="number"
+                              min={1}
+                              max={50}
+                              step={0.1}
+                              className="num-input mono"
+                              value={batchConfig.sensorSizeMm}
+                              onChange={(e) =>
+                                setBatchConfig((p) => ({
+                                  ...p,
+                                  sensorSizeMm: Math.max(1, Number(e.target.value) || 7.06),
+                                }))
+                              }
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="field-row">
+                        <span>分辨率</span>
+                        <div className="seg-group">
+                          {([512, 640, 1024] as ResolutionOption[]).map((r) => (
+                            <button
+                              key={r}
+                              type="button"
+                              className={`seg-btn ${batchConfig.resolution === r ? 'active' : ''}`}
+                              onClick={() => setBatchConfig((p) => ({ ...p, resolution: r }))}
+                            >
+                              {r}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="field-row">
+                        <span>色彩通道</span>
+                        <div className="seg-group">
+                          <button
+                            type="button"
+                            className={`seg-btn ${batchConfig.colorMode === 'mono' ? 'active' : ''}`}
+                            onClick={() => setBatchConfig((p) => ({ ...p, colorMode: 'mono' }))}
+                          >
+                            灰度
+                          </button>
+                          <button
+                            type="button"
+                            className={`seg-btn ${batchConfig.colorMode === 'rgb' ? 'active' : ''}`}
+                            onClick={() => setBatchConfig((p) => ({ ...p, colorMode: 'rgb' }))}
+                          >
+                            RGB
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="slider-block">
+                        <div className="field-row">
+                          <span>Train 比例</span>
+                          <strong className="mono">
+                            {Math.round(batchConfig.trainSplitRatio * 100)}%
+                          </strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.6}
+                          max={0.95}
+                          step={0.05}
+                          value={batchConfig.trainSplitRatio}
+                          onChange={(e) =>
+                            setBatchConfig((p) => ({
+                              ...p,
+                              trainSplitRatio: Number(e.target.value),
+                            }))
+                          }
+                        />
+                      </div>
+
+                      <label className="check-row">
+                        <input
+                          type="checkbox"
+                          checked={batchConfig.includeMasks}
+                          onChange={(e) =>
+                            setBatchConfig((p) => ({ ...p, includeMasks: e.target.checked }))
+                          }
+                        />
+                        <span>导出 PNG 分割掩码</span>
+                      </label>
+
+                      <div className="field-row">
+                        <span>随机种子</span>
+                        <input
+                          type="number"
+                          className="num-input mono"
+                          value={batchConfig.seed}
+                          onChange={(e) =>
+                            setBatchConfig((p) => ({ ...p, seed: Number(e.target.value) || 42 }))
+                          }
+                        />
+                      </div>
+                    </div>
+                  </details>
+
+                  <details className="mwg-accordion">
+                    <summary>
+                      <span>背景域与传感器噪声</span>
+                      <span className="summary-meta">
+                        {BACKDROP_SHORT[batchConfig.backdrop]} ·{' '}
+                        {batchConfig.noise === 'none' ? '无噪' : batchConfig.noise}
+                      </span>
+                    </summary>
+                    <div className="accordion-body">
+                      <div className="field-row">
+                        <span>距离范围 (km)</span>
+                        <div className="dual-num">
+                          <input
+                            type="number"
+                            min={1}
+                            max={150}
+                            className="num-input mono"
+                            value={batchConfig.distanceRangeKm[0]}
+                            onChange={(e) =>
+                              setBatchConfig((p) => ({
+                                ...p,
+                                distanceRangeKm: [
+                                  Number(e.target.value) || 10,
+                                  p.distanceRangeKm[1],
+                                ],
+                              }))
+                            }
+                          />
+                          <span>~</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={150}
+                            className="num-input mono"
+                            value={batchConfig.distanceRangeKm[1]}
+                            onChange={(e) =>
+                              setBatchConfig((p) => ({
+                                ...p,
+                                distanceRangeKm: [
+                                  p.distanceRangeKm[0],
+                                  Number(e.target.value) || 30,
+                                ],
+                              }))
+                            }
+                          />
+                        </div>
+                      </div>
+
+                      <div className="field-row">
+                        <span>背景域</span>
+                        <select
+                          className="auto-select"
+                          value={batchConfig.backdrop}
+                          onChange={(e) => {
+                            const nextMode = e.target.value as BackdropMode;
+                            setBatchConfig((p) => ({
+                              ...p,
+                              backdrop: nextMode,
+                            }));
+                            handleManualChange({
+                              backdrop:
+                                nextMode === 'mixed'
+                                  ? manual.backdrop === 'black'
+                                    ? 'earth_limb'
+                                    : manual.backdrop
+                                  : nextMode,
+                            });
+                          }}
+                        >
+                          <option value="black">纯净深空 (#000000)</option>
+                          <option value="starfield">深空星场</option>
+                          <option value="earth_limb">大气边缘</option>
+                          <option value="earth_nadir">低轨云海</option>
+                          <option value="mixed">四域混合</option>
+                        </select>
+                      </div>
+
+                      {batchConfig.backdrop !== 'black' && (
+                        <button
+                          type="button"
+                          className="btn-ghost-sm full-width"
+                          onClick={() => {
+                            setBackdropSeed((s) => s + 137);
+                            if (batchConfig.backdrop === 'mixed') {
+                              const cycle: ConcreteBackdrop[] = [
+                                'starfield',
+                                'earth_limb',
+                                'earth_nadir',
+                              ];
+                              const curIdx = cycle.indexOf(manual.backdrop);
+                              handleManualChange({
+                                backdrop: cycle[(curIdx + 1) % cycle.length],
+                              });
+                            }
+                          }}
+                        >
+                          {batchConfig.backdrop === 'mixed'
+                            ? '切换混合背景预览与纹理种子'
+                            : '切换背景纹理种子'}
+                        </button>
+                      )}
+
+                      <div className="field-row">
+                        <span>传感器噪声</span>
+                        <select
+                          className="auto-select"
+                          value={batchConfig.noise}
+                          onChange={(e) =>
+                            setBatchConfig((p) => ({
+                              ...p,
+                              noise: e.target.value as NoisePreset,
+                            }))
+                          }
+                        >
+                          <option value="none">无噪 (不输出噪声图)</option>
+                          <option value="low">轻度 (高斯+泊松)</option>
+                          <option value="medium">中度 (高斯+泊松)</option>
+                          <option value="high">强噪 (低照度极限)</option>
+                        </select>
+                      </div>
+
+                      <div className="slider-block">
+                        <div className="field-row">
+                          <span>全画幅偏心幅度</span>
+                          <strong className="mono">
+                            {Math.round(batchConfig.maxShiftRatio * 100)}%
+                          </strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={0.95}
+                          step={0.04}
+                          value={batchConfig.maxShiftRatio}
+                          onChange={(e) =>
+                            setBatchConfig((p) => ({
+                              ...p,
+                              maxShiftRatio: Number(e.target.value),
+                            }))
+                          }
+                        />
+                      </div>
+
+                      <div className="slider-block">
+                        <div className="field-row">
+                          <span>纯背景负样本比例</span>
+                          <strong className="mono">
+                            {Math.round(batchConfig.negativeRatio * 100)}%
+                          </strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={0.25}
+                          step={0.02}
+                          value={batchConfig.negativeRatio}
+                          onChange={(e) =>
+                            setBatchConfig((p) => ({
+                              ...p,
+                              negativeRatio: Number(e.target.value),
+                            }))
+                          }
+                        />
+                      </div>
+
+                      <div className="slider-block">
+                        <div className="field-row">
+                          <span>杂散光概率</span>
+                          <strong className="mono">
+                            {Math.round(batchConfig.strayLightProb * 100)}%
+                          </strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={0.8}
+                          step={0.05}
+                          value={batchConfig.strayLightProb}
+                          onChange={(e) =>
+                            setBatchConfig((p) => ({
+                              ...p,
+                              strayLightProb: Number(e.target.value),
+                            }))
+                          }
+                        />
+                      </div>
+
+                      <div className="slider-block">
+                        <div className="field-row">
+                          <span>运动拖尾上限</span>
+                          <strong className="mono">
+                            {batchConfig.maxMotionBlurPx.toFixed(1)} px
+                          </strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={4}
+                          step={0.2}
+                          value={batchConfig.maxMotionBlurPx}
+                          onChange={(e) =>
+                            setBatchConfig((p) => ({
+                              ...p,
+                              maxMotionBlurPx: Number(e.target.value),
+                            }))
+                          }
+                        />
+                      </div>
+
+                      <label className="check-row">
+                        <input
+                          type="checkbox"
+                          checked={batchConfig.randomizeSun}
+                          onChange={(e) =>
+                            setBatchConfig((p) => ({ ...p, randomizeSun: e.target.checked }))
+                          }
+                        />
+                        <span>随机太阳光照相角</span>
+                      </label>
+
+                      <label className="check-row">
+                        <input
+                          type="checkbox"
+                          checked={batchConfig.allowEdgeTruncation}
+                          onChange={(e) =>
+                            setBatchConfig((p) => ({
+                              ...p,
+                              allowEdgeTruncation: e.target.checked,
+                            }))
+                          }
+                        />
+                        <span>允许边缘部分截断 (默认关闭确保完整入画)</span>
+                      </label>
+                    </div>
+                  </details>
+
+                  <details className="mwg-accordion">
+                    <summary>
+                      <span>姿态球面覆盖</span>
+                      <span className="summary-meta mono">{sphereCoveragePct}%</span>
+                    </summary>
+                    <div className="accordion-body">
+                      <CoverageSphere
+                        samples={samples}
+                        activeModelId={activeModelId}
+                        liveViewDirection={telemetry.viewDirectionBody}
+                        theme={effectiveTheme}
+                      />
+                      {activeModel && telemetry.vertexCount > 0 && (
+                        <div className="mesh-telemetry-foot mono">
+                          {telemetry.vertexCount.toLocaleString()} 顶点 ·{' '}
+                          {telemetry.dimensionsM.join('×')} m
+                        </div>
+                      )}
+                    </div>
+                  </details>
+                </div>
+              ) : (
+                /* Manual Single-Frame Controls + Live Left-Handed Pose Verification */
+                <div className="control-stack">
+                  <div className="batch-action-card">
+                    <div className="field-row">
+                      <strong>单帧姿态与距离控制</strong>
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        title="姿态归零并正对目标，验收左手系 SatQuat={1,0,0,0} 与 CamQuat={0.5,0.5,-0.5,0.5}"
+                        onClick={() =>
+                          handleManualChange({
+                            eulerDeg: [0, 0, 0],
+                            shiftX: 0,
+                            shiftY: 0,
+                            distanceKm: 20,
+                          })
+                        }
+                      >
+                        归零验收自测
+                      </button>
+                    </div>
+
+                    {(['俯仰 X', '偏航 Y', '滚转 Z'] as const).map((axisLabel, idx) => (
+                      <div className="slider-block" key={axisLabel}>
+                        <div className="field-row">
+                          <span>{axisLabel} (°)</span>
+                          <input
+                            type="number"
+                            min={-180}
+                            max={180}
+                            step={1}
+                            className="num-input mono"
+                            value={manual.eulerDeg[idx]}
+                            onChange={(e) => {
+                              const next: [number, number, number] = [...manual.eulerDeg];
+                              next[idx] = Number(e.target.value) || 0;
+                              handleManualChange({ eulerDeg: next });
+                            }}
+                          />
+                        </div>
+                        <input
+                          type="range"
+                          min={-180}
+                          max={180}
+                          step={0.5}
+                          value={manual.eulerDeg[idx]}
+                          onChange={(e) => {
+                            const next: [number, number, number] = [...manual.eulerDeg];
+                            next[idx] = Number(e.target.value);
+                            handleManualChange({ eulerDeg: next });
+                          }}
+                        />
+                      </div>
+                    ))}
+
+                    <div className="slider-block">
+                      <div className="field-row">
+                        <span>拍摄距离</span>
+                        <strong className="mono">{manual.distanceKm.toFixed(1)} km</strong>
+                      </div>
+                      <input
+                        type="range"
+                        min={2}
+                        max={90}
+                        step={0.5}
+                        value={manual.distanceKm}
+                        onChange={(e) =>
+                          handleManualChange({ distanceKm: Number(e.target.value) })
+                        }
+                      />
+                    </div>
+
+                    <div className="slider-block">
+                      <div className="field-row">
+                        <span>偏心 X / Y</span>
+                        <strong className="mono">
+                          {manual.shiftX.toFixed(2)}, {manual.shiftY.toFixed(2)}
+                        </strong>
+                      </div>
+                      <div className="dual-range-row">
+                        <input
+                          type="range"
+                          min={-0.85}
+                          max={0.85}
+                          step={0.02}
+                          aria-label="水平偏心"
+                          value={manual.shiftX}
+                          onChange={(e) =>
+                            handleManualChange({ shiftX: Number(e.target.value) })
+                          }
+                        />
+                        <input
+                          type="range"
+                          min={-0.85}
+                          max={0.85}
+                          step={0.02}
+                          aria-label="垂直偏心"
+                          value={manual.shiftY}
+                          onChange={(e) =>
+                            handleManualChange({ shiftY: Number(e.target.value) })
+                          }
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Live Left-Handed Pose & Phase 1 Six-Angle Readout Card */}
+                  <details className="mwg-accordion" open>
+                    <summary>
+                      <span>左手系四元数与 6 球面角</span>
+                      <span className="summary-meta mono">W, X, Y, Z</span>
+                    </summary>
+                    <div className="accordion-body">
+                      <div className="pose-readout-grid mono">
+                        <div>
+                          <label>SatQuat (W, X, Y, Z)</label>
+                          <strong>
+                            {telemetry.satQuatWXYZ.W}, {telemetry.satQuatWXYZ.X},{' '}
+                            {telemetry.satQuatWXYZ.Y}, {telemetry.satQuatWXYZ.Z}
+                          </strong>
+                        </div>
+                        <div>
+                          <label>CamQuat (W, X, Y, Z)</label>
+                          <strong>
+                            {telemetry.camQuatWXYZ.W}, {telemetry.camQuatWXYZ.X},{' '}
+                            {telemetry.camQuatWXYZ.Y}, {telemetry.camQuatWXYZ.Z}
+                          </strong>
+                        </div>
+                        <div>
+                          <label>平面投影角 αx,y,z (°)</label>
+                          <strong>
+                            {telemetry.sixAngles.alphaDeg.map((v) => v.toFixed(1)).join(', ')}
+                          </strong>
+                        </div>
+                        <div>
+                          <label>空间极角 βx,y,z (°)</label>
+                          <strong>
+                            {telemetry.sixAngles.betaDeg.map((v) => v.toFixed(1)).join(', ')}
+                          </strong>
+                        </div>
+                      </div>
+
+                      <div className="field-row">
+                        <span>载荷相机安装角 (°)</span>
+                        <div className="dual-num">
+                          {([0, 1, 2] as const).map((idx) => (
+                            <input
+                              key={idx}
+                              type="number"
+                              step={5}
+                              aria-label={`载荷相机安装角轴 ${idx + 1}`}
+                              className="num-input mono"
+                              style={{ width: '44px' }}
+                              value={manual.payloadMountEulerDeg[idx]}
+                              onChange={(e) => {
+                                const next: [number, number, number] = [
+                                  ...manual.payloadMountEulerDeg,
+                                ];
+                                next[idx] = Number(e.target.value) || 0;
+                                handleManualChange({ payloadMountEulerDeg: next });
+                                setBatchConfig((p) => ({ ...p, payloadMountEulerDeg: next }));
+                              }}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </details>
+
+                  <details className="mwg-accordion">
+                    <summary>
+                      <span>光照与太空背景</span>
+                      <span className="summary-meta">{BACKDROP_SHORT[manual.backdrop]}</span>
+                    </summary>
+                    <div className="accordion-body">
+                      <div className="field-row">
+                        <span>背景域</span>
+                        <select
+                          className="auto-select"
+                          value={manual.backdrop}
+                          onChange={(e) =>
+                            // Preview/shutter only: never silently rewrites the batch recipe's backdrop
+                            handleManualChange({ backdrop: e.target.value as ConcreteBackdrop })
+                          }
+                        >
+                          <option value="black">纯净深空 (#000000)</option>
+                          <option value="starfield">深空星场</option>
+                          <option value="earth_limb">大气边缘</option>
+                          <option value="earth_nadir">低轨云海</option>
+                        </select>
+                      </div>
+
+                      {manual.backdrop !== 'black' && (
+                        <button
+                          type="button"
+                          className="btn-ghost-sm full-width"
+                          onClick={() => setBackdropSeed((s) => s + 137)}
+                        >
+                          切换背景纹理种子
+                        </button>
+                      )}
+
+                      <div className="slider-block">
+                        <div className="field-row">
+                          <span>太阳方位角</span>
+                          <strong className="mono">{manual.sunAzimuthDeg.toFixed(0)}°</strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={-180}
+                          max={180}
+                          step={1}
+                          value={manual.sunAzimuthDeg}
+                          onChange={(e) =>
+                            handleManualChange({ sunAzimuthDeg: Number(e.target.value) })
+                          }
+                        />
+                      </div>
+
+                      <div className="slider-block">
+                        <div className="field-row">
+                          <span>太阳高度角</span>
+                          <strong className="mono">{manual.sunElevationDeg.toFixed(0)}°</strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={-85}
+                          max={85}
+                          step={1}
+                          value={manual.sunElevationDeg}
+                          onChange={(e) =>
+                            handleManualChange({ sunElevationDeg: Number(e.target.value) })
+                          }
+                        />
+                      </div>
+
+                      <div className="slider-block">
+                        <div className="field-row">
+                          <span>杂散光耀斑</span>
+                          <strong className="mono">{Math.round(manual.strayLight * 100)}%</strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={0.85}
+                          step={0.05}
+                          value={manual.strayLight}
+                          onChange={(e) =>
+                            handleManualChange({ strayLight: Number(e.target.value) })
+                          }
+                        />
+                      </div>
+                    </div>
+                  </details>
+
+                  <details className="mwg-accordion">
+                    <summary>
+                      <span>镜头与传感器噪声</span>
+                      <span className="summary-meta">
+                        {manual.resolution}px · {manual.noise === 'none' ? '无噪' : manual.noise}
+                      </span>
+                    </summary>
+                    <div className="accordion-body">
+                      <div className="field-row">
+                        <span>镜头模式</span>
+                        <div className="seg-group">
+                          <button
+                            type="button"
+                            className={`seg-btn ${manual.opticsMode === 'auto_fit' ? 'active' : ''}`}
+                            onClick={() => handleManualChange({ opticsMode: 'auto_fit' })}
+                          >
+                            自适应
+                          </button>
+                          <button
+                            type="button"
+                            className={`seg-btn ${manual.opticsMode === 'physical_fixed' ? 'active' : ''}`}
+                            onClick={() => handleManualChange({ opticsMode: 'physical_fixed' })}
+                          >
+                            固定镜头
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="field-row">
+                        <span>分辨率</span>
+                        <div className="seg-group">
+                          {([512, 640, 1024] as ResolutionOption[]).map((r) => (
+                            <button
+                              key={r}
+                              type="button"
+                              className={`seg-btn ${manual.resolution === r ? 'active' : ''}`}
+                              onClick={() => handleManualChange({ resolution: r })}
+                            >
+                              {r}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="field-row">
+                        <span>拍照成片色彩</span>
+                        <div className="seg-group">
+                          <button
+                            type="button"
+                            className={`seg-btn ${manual.colorMode === 'mono' ? 'active' : ''}`}
+                            onClick={() =>
+                              handleManualChange({ colorMode: 'mono' as SensorColorMode })
+                            }
+                          >
+                            灰度
+                          </button>
+                          <button
+                            type="button"
+                            className={`seg-btn ${manual.colorMode === 'rgb' ? 'active' : ''}`}
+                            onClick={() =>
+                              handleManualChange({ colorMode: 'rgb' as SensorColorMode })
+                            }
+                          >
+                            彩色
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="field-row">
+                        <span>抓拍噪声档位</span>
+                        <select
+                          className="auto-select"
+                          value={manual.noise}
+                          onChange={(e) =>
+                            handleManualChange({ noise: e.target.value as NoisePreset })
+                          }
+                        >
+                          <option value="none">无噪</option>
+                          <option value="low">轻度</option>
+                          <option value="medium">中度</option>
+                          <option value="high">强噪</option>
+                        </select>
+                      </div>
+
+                      <div className="slider-block">
+                        <div className="field-row">
+                          <span>光学弥散 (PSF)</span>
+                          <strong className="mono">{manual.psfBlurPx.toFixed(1)} px</strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={2.5}
+                          step={0.1}
+                          value={manual.psfBlurPx}
+                          onChange={(e) =>
+                            handleManualChange({ psfBlurPx: Number(e.target.value) })
+                          }
+                        />
+                      </div>
+
+                      <div className="slider-block">
+                        <div className="field-row">
+                          <span>运动拖尾</span>
+                          <strong className="mono">{manual.motionBlurPx.toFixed(1)} px</strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={4}
+                          step={0.2}
+                          value={manual.motionBlurPx}
+                          onChange={(e) =>
+                            handleManualChange({ motionBlurPx: Number(e.target.value) })
+                          }
+                        />
+                      </div>
+                    </div>
+                  </details>
+                </div>
+              )}
+            </div>
+          </aside>
+        )}
+      </div>
+
+      <DatasetInspectorModal
+        sample={inspectingSample}
+        classId={
+          inspectingSample
+            ? (splitPlan.classIndexByModelId.get(inspectingSample.modelId) ?? 0)
+            : 0
+        }
+        onClose={() => setInspectingId(null)}
+        onDelete={handleDeleteSample}
+        onNavigate={navigateInspector}
+      />
+
+      {/* Native Modal Confirmation `<dialog>` (`dialog` guide) */}
+      <dialog
+        ref={confirmClearDialogRef}
+        className="confirm-dialog"
+        aria-labelledby="confirm-clear-title"
+        onClose={handleConfirmClearClose}
+      >
+        <form method="dialog" className="confirm-dialog-form">
+          <h2 id="confirm-clear-title">清空当前数据集？</h2>
+          <p>
+            当前工作区共有 <strong className="mono">{samples.length}</strong> 张已采集样本，清空后不可撤销。
+          </p>
+          <div className="confirm-dialog-actions">
+            <button type="submit" value="cancel" className="btn-ghost-sm" autoFocus>
+              取消
+            </button>
+            <button type="submit" value="confirm" className="btn-danger-solid">
+              确认清空
+            </button>
+          </div>
+        </form>
+      </dialog>
+
+      {/* Top-Layer Manual Popover Toast */}
+      <div ref={toastRef} popover="manual" className="studio-toast" role="status">
+        {toastMessage}
+      </div>
+    </div>
+  );
+}

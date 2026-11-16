@@ -1,0 +1,791 @@
+import type { CapturedSample, NoisePreset } from '../types.ts';
+import {
+  LEFT_HANDED_CAMERA_COORD_INFO,
+  LEFT_HANDED_WORLD_COORD_INFO,
+  buildPoseJsonRecord,
+} from './poseTruth.ts';
+import { utf8, type FileData, type VirtualFileEntry } from './zip.ts';
+
+export {
+  buildZipArchive,
+  buildZipBlobAsync,
+  buildZipChunks,
+  crc32,
+  type FileData,
+  type VirtualFileEntry,
+} from './zip.ts';
+
+export interface DatasetSplitPlan {
+  classes: { id: number; modelId: string; name: string }[];
+  classIndexByModelId: Map<string, number>;
+  trainSamples: CapturedSample[];
+  valSamples: CapturedSample[];
+}
+/**
+ * Stratified per-class split into train and val subsets (preserving background-only negative samples without polluting class IDs).
+ */
+export function planDatasetSplit(
+  samples: CapturedSample[],
+  trainSplitRatio: number,
+): DatasetSplitPlan {
+  const ratio = Math.max(0.5, Math.min(0.95, trainSplitRatio));
+  const byModel = new Map<string, CapturedSample[]>();
+  const modelNames = new Map<string, string>();
+  const negativeSamples: CapturedSample[] = [];
+
+  for (const sample of samples) {
+    if (sample.isNegative) {
+      negativeSamples.push(sample);
+      continue;
+    }
+    let list = byModel.get(sample.modelId);
+    if (!list) {
+      list = [];
+      byModel.set(sample.modelId, list);
+    }
+    list.push(sample);
+    modelNames.set(sample.modelId, sample.modelName);
+  }
+
+  const sortedModelIds = [...byModel.keys()].sort();
+  const classes = sortedModelIds.map((modelId, id) => ({
+    id,
+    modelId,
+    name: modelNames.get(modelId) ?? modelId,
+  }));
+  const classIndexByModelId = new Map(classes.map((c) => [c.modelId, c.id]));
+
+  const trainSamples: CapturedSample[] = [];
+  const valSamples: CapturedSample[] = [];
+
+  for (const modelId of sortedModelIds) {
+    const group = byModel.get(modelId)!;
+    if (group.length === 1) {
+      trainSamples.push(group[0]);
+    } else {
+      const valCount = Math.max(1, Math.round(group.length * (1 - ratio)));
+      const trainCount = group.length - valCount;
+      for (let i = 0; i < group.length; i++) {
+        if (i < trainCount) trainSamples.push(group[i]);
+        else valSamples.push(group[i]);
+      }
+    }
+  }
+
+  if (negativeSamples.length === 1) {
+    trainSamples.push(negativeSamples[0]);
+  } else if (negativeSamples.length > 1) {
+    const negVal = Math.max(1, Math.round(negativeSamples.length * (1 - ratio)));
+    const negTrain = negativeSamples.length - negVal;
+    for (let i = 0; i < negativeSamples.length; i++) {
+      if (i < negTrain) trainSamples.push(negativeSamples[i]);
+      else valSamples.push(negativeSamples[i]);
+    }
+  }
+
+  return { classes, classIndexByModelId, trainSamples, valSamples };
+}
+
+function buildCocoAnnotations(
+  subset: CapturedSample[],
+  classes: DatasetSplitPlan['classes'],
+  classIndexByModelId: Map<string, number>,
+  split: 'train' | 'val',
+) {
+  const images = subset.map((s, idx) => {
+    const ext = s.imageFormat === 'jpeg' ? 'jpg' : 'png';
+    const stem = `${s.modelId}_${String(idx + 1).padStart(5, '0')}`;
+    return {
+      id: idx + 1,
+      file_name: `images/${split}/${stem}.${ext}`,
+      width: s.resolution,
+      height: s.resolution,
+      date_captured: s.createdAt,
+      is_negative: Boolean(s.isNegative),
+    };
+  });
+
+  const annotations: unknown[] = [];
+  let annId = 1;
+  subset.forEach((s, idx) => {
+    if (s.isNegative) return; // MS-COCO standard: negative images appear in `images` with 0 `annotations`
+    const w = Number((s.bbox.xmax - s.bbox.xmin).toFixed(2));
+    const h = Number((s.bbox.ymax - s.bbox.ymin).toFixed(2));
+    const keypointsFlat: number[] = [];
+    let numKeypoints = 0;
+    for (const kp of s.keypoints) {
+      const vis = kp.inFrame ? 2 : 0;
+      if (vis > 0) numKeypoints++;
+      keypointsFlat.push(kp.u, kp.v, vis);
+    }
+
+    const segPx: number[] = [];
+    for (let i = 0; i < s.segmentationNorm.length; i += 2) {
+      segPx.push(
+        Number((s.segmentationNorm[i] * s.resolution).toFixed(2)),
+        Number((s.segmentationNorm[i + 1] * s.resolution).toFixed(2)),
+      );
+    }
+
+    const exactArea =
+      s.foregroundRatio > 0
+        ? Number((s.foregroundRatio * s.resolution * s.resolution).toFixed(2))
+        : Number((w * h).toFixed(2));
+
+    annotations.push({
+      id: annId++,
+      image_id: idx + 1,
+      category_id: (classIndexByModelId.get(s.modelId) ?? 0) + 1,
+      bbox: [s.bbox.xmin, s.bbox.ymin, w, h],
+      obb_corners: s.obb.corners,
+      segmentation: segPx.length >= 6 ? [segPx] : [],
+      area: exactArea,
+      iscrowd: 0,
+      num_keypoints: numKeypoints,
+      keypoints: keypointsFlat,
+    });
+  });
+
+  const categories = classes.map((c) => ({
+    id: c.id + 1,
+    name: c.modelId,
+    display_name: c.name,
+    supercategory: 'spacecraft',
+    keypoints: [
+      'centroid',
+      'obb_lbn',
+      'obb_rbn',
+      'obb_ltn',
+      'obb_rtn',
+      'obb_lbf',
+      'obb_rbf',
+      'obb_ltf',
+      'obb_rtf',
+    ],
+  }));
+
+  return {
+    info: {
+      description: 'OrbitalLens Studio Multi-Task Synthetic Spacecraft Dataset',
+      version: '2.0.0',
+      year: new Date().getFullYear(),
+    },
+    images,
+    annotations,
+    categories,
+  };
+}
+
+function buildTrainPythonScript(): string {
+  return [
+    '#!/usr/bin/env python3',
+    '"""',
+    'OrbitalLens Studio — Turnkey Ultralytics YOLO11 Training Launcher',
+    'Supports all 4 tasks out-of-the-box without manual folder renaming:',
+    '  python scripts/train_yolo.py --task detect  --model yolo11n.pt      --epochs 100',
+    '  python scripts/train_yolo.py --task obb     --model yolo11n-obb.pt  --epochs 100',
+    '  python scripts/train_yolo.py --task segment --model yolo11n-seg.pt  --epochs 100',
+    '  python scripts/train_yolo.py --task pose    --model yolo11n-pose.pt --epochs 120',
+    '"""',
+    'import argparse',
+    'import shutil',
+    'from pathlib import Path',
+    '',
+    'TASK_MAP = {',
+    '    "detect": ("data.yaml", "labels_det", "yolo11n.pt"),',
+    '    "obb": ("data_obb.yaml", "labels_obb", "yolo11n-obb.pt"),',
+    '    "segment": ("data_seg.yaml", "labels_seg", "yolo11n-seg.pt"),',
+    '    "pose": ("data_pose.yaml", "labels_pose", "yolo11n-pose.pt"),',
+    '}',
+    '',
+    'def main() -> None:',
+    '    parser = argparse.ArgumentParser(description="Train YOLO11 on OrbitalLens dataset")',
+    '    parser.add_argument("--task", choices=list(TASK_MAP.keys()), default="detect")',
+    '    parser.add_argument("--model", type=str, default=None)',
+    '    parser.add_argument("--epochs", type=int, default=100)',
+    '    parser.add_argument("--imgsz", type=int, default=640)',
+    '    parser.add_argument("--batch", type=int, default=16)',
+    '    args = parser.parse_args()',
+    '',
+    '    root = Path(__file__).resolve().parent.parent',
+    '    yaml_name, src_labels_name, default_weights = TASK_MAP[args.task]',
+    '    weights = args.model or default_weights',
+    '',
+    '    labels_active = root / "labels"',
+    '    labels_det_backup = root / "labels_det"',
+    '    if labels_active.exists() and not labels_det_backup.exists():',
+    '        shutil.copytree(labels_active, labels_det_backup)',
+    '',
+    '    src_labels = root / src_labels_name',
+    '    if src_labels.exists():',
+    '        if labels_active.exists():',
+    '            shutil.rmtree(labels_active)',
+    '        shutil.copytree(src_labels, labels_active)',
+    '        print(f"[OrbitalLens] Activated label set: {src_labels_name} -> labels/")',
+    '',
+    '    from ultralytics import YOLO',
+    '    model = YOLO(weights)',
+    '    model.train(',
+    '        data=str(root / yaml_name),',
+    '        epochs=args.epochs,',
+    '        imgsz=args.imgsz,',
+    '        batch=args.batch,',
+    '    )',
+    '',
+    'if __name__ == "__main__":',
+    '    main()',
+    '',
+  ].join('\n');
+}
+
+function buildVisualizePythonScript(): string {
+  return [
+    '#!/usr/bin/env python3',
+    '"""',
+    'OrbitalLens Studio — Ground Truth Visual Verification Script',
+    'Draws 2D BBox, 2D Rotated OBB, Segmentation Contour, and 3D OBB Keypoints onto samples.',
+    'Usage: python scripts/visualize_gt.py',
+    '"""',
+    'import json',
+    'from pathlib import Path',
+    'import cv2',
+    'import numpy as np',
+    '',
+    'def main() -> None:',
+    '    root = Path(__file__).resolve().parent.parent',
+    '    poses_path = root / "annotations" / "poses_6dof.json"',
+    '    records = json.loads(poses_path.read_text(encoding="utf-8"))[:16]',
+    '    tiles = []',
+    '    for rec in records:',
+    '        img = cv2.imread(str(root / rec["filename"]))',
+    '        if img is None:',
+    '            continue',
+    '        img = cv2.resize(img, (320, 320))',
+    '        scale = 320.0 / float(rec["resolution"])',
+    '        # Draw Segmentation Polygon (amber)',
+    '        seg = rec.get("segmentation_norm", [])',
+    '        if len(seg) >= 6:',
+    '            pts = np.array([[seg[i] * 320, seg[i + 1] * 320] for i in range(0, len(seg), 2)], np.int32)',
+    '            cv2.polylines(img, [pts], True, (0, 190, 255), 1, cv2.LINE_AA)',
+    '        # Draw 2D Oriented Bounding Box (cyan)',
+    '        obb = rec.get("obb_corners_px")',
+    '        if obb:',
+    '            obb_pts = np.array([[p[0] * scale, p[1] * scale] for p in obb], np.int32)',
+    '            cv2.polylines(img, [obb_pts], True, (248, 189, 56), 1, cv2.LINE_AA)',
+    '        # Draw 2D AABB (emerald)',
+    '        x1, y1, x2, y2 = [int(v * scale) for v in rec["bbox_xyxy_px"]]',
+    '        cv2.rectangle(img, (x1, y1), (x2, y2), (129, 185, 16), 2)',
+    '        cv2.putText(img, f"cls:{rec[\'class_id\']} {rec[\'model_id\']}", (8, 20),',
+    '                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 255, 180), 1, cv2.LINE_AA)',
+    '        tiles.append(img)',
+    '    if not tiles:',
+    '        return',
+    '    cols = min(4, len(tiles))',
+    '    rows = (len(tiles) + cols - 1) // cols',
+    '    while len(tiles) < rows * cols:',
+    '        tiles.append(np.zeros_like(tiles[0]))',
+    '    grid = np.vstack([np.hstack(tiles[r * cols:(r + 1) * cols]) for r in range(rows)])',
+    '    out_file = root / "gt_verification_grid.png"',
+    '    cv2.imwrite(str(out_file), grid)',
+    '    print(f"[OrbitalLens] Saved verification grid -> {out_file}")',
+    '',
+    'if __name__ == "__main__":',
+    '    main()',
+    '',
+  ].join('\n');
+}
+
+/**
+ * Compiles all captured samples into a turnkey, ready-to-train 5-task dataset file tree:
+ * 1. Ultralytics YOLO Detection (`data.yaml` + `labels/{train,val}/*.txt`)
+ * 2. Ultralytics YOLO 2D Oriented Box (`data_obb.yaml` + `labels_obb/{train,val}/*.txt`)
+ * 3. Ultralytics YOLO Instance Segmentation (`data_seg.yaml` + `labels_seg/{train,val}/*.txt` + `masks/`)
+ * 4. Ultralytics YOLO 9-Keypoint 3D OBB Pose (`data_pose.yaml` + `labels_pose/{train,val}/*.txt`)
+ * 5. MS-COCO JSON (`annotations/instances_{train,val}.json`) & SPEED+ 6-DoF (`annotations/poses_6dof.json`)
+ */
+export function buildDatasetFiles(
+  samples: CapturedSample[],
+  trainSplitRatio = 0.8,
+): VirtualFileEntry[] {
+  if (samples.length === 0) {
+    throw new Error('当前数据集为空，请先快门拍摄或批量合成样本。');
+  }
+
+  const plan = planDatasetSplit(samples, trainSplitRatio);
+  const files: VirtualFileEntry[] = [];
+  const poses6DoF: unknown[] = [];
+
+  const effectiveClasses =
+    plan.classes.length > 0
+      ? plan.classes
+      : [{ id: 0, modelId: 'spacecraft', name: '空间目标' }];
+
+  const namesYaml = effectiveClasses
+    .map((c) => `  ${c.id}: ${c.modelId} # ${c.name}`)
+    .join('\n');
+
+  const valPath = plan.valSamples.length > 0 ? 'images/val' : 'images/train';
+
+  const makeYaml = (headerComment: string, extraLines: string[] = []) =>
+    [
+      headerComment,
+      'path: .',
+      'train: images/train',
+      `val: ${valPath}`,
+      ...extraLines,
+      `nc: ${effectiveClasses.length}`,
+      'names:',
+      namesYaml,
+      '',
+    ].join('\n');
+
+  files.push({
+    path: 'data.yaml',
+    bytes: utf8(
+      makeYaml(
+        '# OrbitalLens Studio — YOLO Object Detection (python scripts/train_yolo.py --task detect)',
+      ),
+    ),
+  });
+  files.push({
+    path: 'data_obb.yaml',
+    bytes: utf8(
+      makeYaml(
+        '# OrbitalLens Studio — YOLO 2D Oriented Bounding Box (python scripts/train_yolo.py --task obb)',
+      ),
+    ),
+  });
+  files.push({
+    path: 'data_seg.yaml',
+    bytes: utf8(
+      makeYaml(
+        '# OrbitalLens Studio — YOLO Instance Segmentation (python scripts/train_yolo.py --task segment)',
+      ),
+    ),
+  });
+  files.push({
+    path: 'data_pose.yaml',
+    bytes: utf8(
+      makeYaml(
+        '# OrbitalLens Studio — YOLO 9-Keypoint 3D-OBB Pose (python scripts/train_yolo.py --task pose)',
+        ['kpt_shape: [9, 3]'],
+      ),
+    ),
+  });
+
+  files.push({
+    path: 'classes.txt',
+    bytes: utf8(effectiveClasses.map((c) => c.modelId).join('\n') + '\n'),
+  });
+
+  const emitSubset = (subset: CapturedSample[], split: 'train' | 'val') => {
+    subset.forEach((sample, idx) => {
+      const classId = plan.classIndexByModelId.get(sample.modelId) ?? 0;
+      const ext = sample.imageFormat === 'jpeg' ? 'jpg' : 'png';
+      const stem = `${sample.modelId}_${String(idx + 1).padStart(5, '0')}`;
+      const imgPath = `images/${split}/${stem}.${ext}`;
+
+      files.push({ path: imgPath, bytes: sample.cleanBlob });
+      if (sample.noisePreset !== 'none' && sample.noisyBlob) {
+        files.push({
+          path: `images_noisy/${split}/${stem}.${ext}`,
+          bytes: sample.noisyBlob,
+        });
+      }
+
+      if (sample.maskBlob) {
+        files.push({ path: `masks/${split}/${stem}.png`, bytes: sample.maskBlob });
+      }
+
+      files.push({
+        path: `poses/${split}/${stem}.json`,
+        bytes: utf8(
+          JSON.stringify(
+            buildPoseJsonRecord(sample.pose, {
+              modelId: sample.modelId,
+              modelName: sample.modelName,
+              resolution: sample.resolution,
+              isNegative: sample.isNegative,
+            }),
+            null,
+            2,
+          ) + '\n',
+        ),
+      });
+
+      if (sample.isNegative) {
+        // Ultralytics YOLO standard: empty .txt file indicates a background-only negative image (0 instances)
+        const emptyBytes = utf8('');
+        files.push({ path: `labels/${split}/${stem}.txt`, bytes: emptyBytes });
+        files.push({ path: `labels_obb/${split}/${stem}.txt`, bytes: emptyBytes });
+        files.push({ path: `labels_seg/${split}/${stem}.txt`, bytes: emptyBytes });
+        files.push({ path: `labels_pose/${split}/${stem}.txt`, bytes: emptyBytes });
+        return;
+      }
+
+      // 1. YOLO Detection: class_id cx cy w h
+      const yoloDetLine = `${classId} ${sample.bbox.cxNorm.toFixed(6)} ${sample.bbox.cyNorm.toFixed(6)} ${sample.bbox.wNorm.toFixed(6)} ${sample.bbox.hNorm.toFixed(6)}\n`;
+      files.push({ path: `labels/${split}/${stem}.txt`, bytes: utf8(yoloDetLine) });
+
+      // 2. YOLO-OBB: class_id x1 y1 x2 y2 x3 y3 x4 y4
+      const obbCoords = sample.obb.cornersNorm.map((v) => v.toFixed(6)).join(' ');
+      files.push({
+        path: `labels_obb/${split}/${stem}.txt`,
+        bytes: utf8(`${classId} ${obbCoords}\n`),
+      });
+
+      // 3. YOLO-Seg: class_id x1 y1 x2 y2 ... xn yn
+      const segTokens =
+        sample.segmentationNorm.length >= 6
+          ? sample.segmentationNorm.map((v) => v.toFixed(6)).join(' ')
+          : obbCoords;
+      files.push({
+        path: `labels_seg/${split}/${stem}.txt`,
+        bytes: utf8(`${classId} ${segTokens}\n`),
+      });
+
+      // 4. YOLO-Pose 9-keypoint: class_id cx cy w h (kp_x kp_y vis) * 9
+      const kpTokens = sample.keypoints
+        .map((kp) => {
+          const uClamped = Math.max(0, Math.min(1, kp.uNorm)).toFixed(6);
+          const vClamped = Math.max(0, Math.min(1, kp.vNorm)).toFixed(6);
+          const vis = kp.inFrame ? 2 : 1;
+          return `${uClamped} ${vClamped} ${vis}`;
+        })
+        .join(' ');
+      files.push({
+        path: `labels_pose/${split}/${stem}.txt`,
+        bytes: utf8(`${yoloDetLine.trim()} ${kpTokens}\n`),
+      });
+
+      poses6DoF.push({
+        filename: imgPath,
+        split,
+        class_id: classId,
+        model_id: sample.modelId,
+        model_name: sample.modelName,
+        resolution: sample.resolution,
+        color_mode: sample.colorMode,
+        backdrop: sample.backdropUsed,
+        optics_mode: sample.pose.opticsMode,
+        CoordinateInfo: LEFT_HANDED_WORLD_COORD_INFO,
+        CameraCoordInfo: LEFT_HANDED_CAMERA_COORD_INFO,
+        Location: {
+          SatQuat: sample.pose.satQuatWXYZ,
+          CamQuat: sample.pose.camQuatWXYZ,
+        },
+        six_spherical_angles: sample.pose.sixAngles,
+        q_xyzw: sample.pose.quaternionXYZW,
+        euler_xyz_deg: sample.pose.eulerDeg,
+        r_Vo2To_vbs_true_m: sample.pose.translationCamM,
+        distance_km: sample.pose.distanceKm,
+        camera_intrinsics_K: sample.pose.cameraIntrinsicsK,
+        fov_deg: sample.pose.fovDeg,
+        sun_azimuth_deg: sample.pose.sunAzimuthDeg,
+        sun_elevation_deg: sample.pose.sunElevationDeg,
+        solar_phase_deg: sample.pose.solarPhaseDeg,
+        foreground_ratio: sample.foregroundRatio,
+        bbox_xyxy_px: [
+          sample.bbox.xmin,
+          sample.bbox.ymin,
+          sample.bbox.xmax,
+          sample.bbox.ymax,
+        ],
+        obb_corners_px: sample.obb.corners,
+        obb_angle_deg: sample.obb.angleDeg,
+        segmentation_norm: sample.segmentationNorm,
+        keypoints_2d: sample.keypoints,
+      });
+    });
+  };
+
+  emitSubset(plan.trainSamples, 'train');
+  emitSubset(plan.valSamples, 'val');
+
+  files.push({
+    path: 'annotations/instances_train.json',
+    bytes: utf8(
+      JSON.stringify(
+        buildCocoAnnotations(
+          plan.trainSamples,
+          effectiveClasses,
+          plan.classIndexByModelId,
+          'train',
+        ),
+        null,
+        2,
+      ) + '\n',
+    ),
+  });
+
+  if (plan.valSamples.length > 0) {
+    files.push({
+      path: 'annotations/instances_val.json',
+      bytes: utf8(
+        JSON.stringify(
+          buildCocoAnnotations(
+            plan.valSamples,
+            effectiveClasses,
+            plan.classIndexByModelId,
+            'val',
+          ),
+          null,
+          2,
+        ) + '\n',
+      ),
+    });
+  }
+
+  files.push({
+    path: 'annotations/poses_6dof.json',
+    bytes: utf8(JSON.stringify(poses6DoF, null, 2) + '\n'),
+  });
+
+  const summary = {
+    generator: 'OrbitalLens Studio v2.0.0',
+    exported_at: new Date().toISOString(),
+    total_samples: samples.length,
+    train_samples: plan.trainSamples.length,
+    val_samples: plan.valSamples.length,
+    classes: plan.classes,
+    tasks_supported: ['detect', 'obb', 'segment', 'pose', 'coco', 'speed_plus_6dof'],
+    includes_masks: samples.some((s) => Boolean(s.maskBlob)),
+  };
+  files.push({
+    path: 'dataset_summary.json',
+    bytes: utf8(JSON.stringify(summary, null, 2) + '\n'),
+  });
+
+  files.push({ path: 'scripts/train_yolo.py', bytes: utf8(buildTrainPythonScript()) });
+  files.push({ path: 'scripts/visualize_gt.py', bytes: utf8(buildVisualizePythonScript()) });
+
+  const quickstartMd = [
+    '# OrbitalLens Studio v2.0 — 五合一空间目标视觉训练集指南',
+    '',
+    `- **样本总数**: ${samples.length} 张 (Train: ${plan.trainSamples.length} / Val: ${plan.valSamples.length})`,
+    `- **目标类别数**: ${plan.classes.length} 类 (${plan.classes.map((c) => c.name).join('、')})`,
+    '',
+    '## 一键启动训练 (支持水平检测 / 旋转框 OBB / 实例分割 Seg / 9点三维姿态 Pose)',
+    '数据集内置了自动切换对应标签目录的训练启动脚本 `scripts/train_yolo.py`：',
+    '```bash',
+    'pip install ultralytics opencv-python',
+    '',
+    '# 1) 标准 2D 目标检测 (YOLO-Detect)',
+    'python scripts/train_yolo.py --task detect --model yolo11n.pt --epochs 100',
+    '',
+    '# 2) 旋转有向包围盒检测 (YOLO-OBB，对倾斜长太阳翼卫星紧致度极高)',
+    'python scripts/train_yolo.py --task obb --model yolo11n-obb.pt --epochs 100',
+    '',
+    '# 3) 像素级轮廓实例分割 (YOLO-Seg)',
+    'python scripts/train_yolo.py --task segment --model yolo11n-seg.pt --epochs 100',
+    '',
+    '# 4) 质心 + 8角点三维包围盒姿态估计 (YOLO-Pose)',
+    'python scripts/train_yolo.py --task pose --model yolo11n-pose.pt --epochs 120',
+    '```',
+    '',
+    '## 真值可视化校验',
+    '```bash',
+    'python scripts/visualize_gt.py  # 自动生成四合一真值拼图 gt_verification_grid.png',
+    '```',
+    '',
+    '## 6-DoF 航天器位姿真值 (SPEED+ 兼容格式)',
+    '详见 `annotations/poses_6dof.json`，包含相机内参矩阵 `K`、太阳相位角 `solar_phase_deg`、四元数 `q_xyzw` 与相机系三维位置 `r_Vo2To_vbs_true_m`。',
+    '',
+  ].join('\n');
+  files.push({ path: 'README_TRAIN.md', bytes: utf8(quickstartMd) });
+
+  return files;
+}
+
+export interface ConciseExportOptions {
+  /** Additional decoupled noise packs synthesized from cleanBlob, keyed by tier ('low' | 'medium' | 'high') */
+  extraNoisePacks?: Partial<Record<Exclude<NoisePreset, 'none'>, FileData[]>>;
+}
+
+/**
+ * Default Concise Dataset Exporter (`'concise'`, Phase 1 & Phase 2 canonical layout):
+ * - `images/000000.png`        — Clean lossless images (`cleanBytes`)
+ * - `images_noisy/000000.png`  — Present ONLY when noise is enabled (`noisePreset !== 'none'`); omitted completely when noise is off
+ * - `labels/000000.txt`        — 1-to-1 YOLO bounding box (`class_id cx cy w h`)
+ * - `poses/000000.json`        — 1-to-1 Left-Handed `Location.{SatQuat,CamQuat}` + Phase 1 6 spherical angles
+ * - `classes.txt`, `data.yaml`, and optional `masks/000000.png`
+ */
+export function buildConciseDatasetFiles(
+  samples: CapturedSample[],
+  options: ConciseExportOptions = {},
+): VirtualFileEntry[] {
+  if (samples.length === 0) {
+    throw new Error('当前数据集为空，请先快门拍摄或批量合成样本。');
+  }
+
+  const plan = planDatasetSplit(samples, 0.8);
+  const effectiveClasses =
+    plan.classes.length > 0
+      ? plan.classes
+      : [{ id: 0, modelId: 'spacecraft', name: '空间目标' }];
+
+  const files: VirtualFileEntry[] = [];
+
+  const namesYaml = effectiveClasses
+    .map((c) => `  ${c.id}: ${c.modelId} # ${c.name}`)
+    .join('\n');
+
+  files.push({
+    path: 'data.yaml',
+    bytes: utf8(
+      [
+        '# OrbitalLens Studio — 简洁标准目录结构 (images / labels / poses 一一对应)',
+        'path: .',
+        'train: images',
+        'val: images',
+        `nc: ${effectiveClasses.length}`,
+        'names:',
+        namesYaml,
+        '',
+      ].join('\n'),
+    ),
+  });
+
+  files.push({
+    path: 'classes.txt',
+    bytes: utf8(effectiveClasses.map((c) => c.modelId).join('\n') + '\n'),
+  });
+
+  const extraTiers = Object.entries(options.extraNoisePacks ?? {}).filter(
+    (entry): entry is [Exclude<NoisePreset, 'none'>, FileData[]] =>
+      Array.isArray(entry[1]) && entry[1].length === samples.length,
+  );
+
+  samples.forEach((sample, idx) => {
+    const stem = String(idx).padStart(6, '0');
+    const ext = sample.imageFormat === 'jpeg' ? 'jpg' : 'png';
+    const classId = plan.classIndexByModelId.get(sample.modelId) ?? 0;
+
+    // 1. Clean reference image (`images/000000.png`)
+    files.push({
+      path: `images/${stem}.${ext}`,
+      bytes: sample.cleanBlob,
+    });
+
+    // 2. Active noisy image (`images_noisy/000000.png`) — ONLY emitted when noise is enabled!
+    if (sample.noisePreset !== 'none' && sample.noisyBlob) {
+      files.push({
+        path: `images_noisy/${stem}.${ext}`,
+        bytes: sample.noisyBlob,
+      });
+    }
+
+    // 3. Optional multi-tier noise packs reusing the exact same clean image (`images_noisy_low/`, etc.)
+    for (const [tier, pack] of extraTiers) {
+      if (tier === sample.noisePreset && sample.noisyBlob) continue;
+      files.push({
+        path: `images_noisy_${tier}/${stem}.${ext}`,
+        bytes: pack[idx],
+      });
+    }
+
+    // 4. Optional binary silhouette mask
+    if (sample.maskBlob) {
+      files.push({
+        path: `masks/${stem}.png`,
+        bytes: sample.maskBlob,
+      });
+    }
+
+    // 5. 1-to-1 YOLO label (`labels/000000.txt`)
+    if (sample.isNegative) {
+      files.push({ path: `labels/${stem}.txt`, bytes: utf8('') });
+    } else {
+      const yoloLine = `${classId} ${sample.bbox.cxNorm.toFixed(6)} ${sample.bbox.cyNorm.toFixed(6)} ${sample.bbox.wNorm.toFixed(6)} ${sample.bbox.hNorm.toFixed(6)}\n`;
+      files.push({ path: `labels/${stem}.txt`, bytes: utf8(yoloLine) });
+    }
+
+    // 6. 1-to-1 Left-Handed Pose JSON (`poses/000000.json`)
+    const poseRecord = buildPoseJsonRecord(sample.pose, {
+      modelId: sample.modelId,
+      modelName: sample.modelName,
+      resolution: sample.resolution,
+      isNegative: sample.isNegative,
+    });
+    files.push({
+      path: `poses/${stem}.json`,
+      bytes: utf8(JSON.stringify(poseRecord, null, 2) + '\n'),
+    });
+  });
+
+  return files;
+}
+
+/**
+ * Incremental Noise-Only Exporter (Phase 2 Priority 4):
+ * Emits ONLY `images_noisy_<tier>/000000.png ...` reusing existing clean images,
+ * without re-writing `images/`, `labels/`, or `poses/` on disk.
+ */
+export function buildIncrementalNoiseFiles(
+  samples: CapturedSample[],
+  tier: Exclude<NoisePreset, 'none'>,
+  noisyBytesList: FileData[],
+  folderName = `images_noisy_${tier}`,
+): VirtualFileEntry[] {
+  return samples.map((sample, idx) => {
+    const stem = String(idx).padStart(6, '0');
+    const ext = sample.imageFormat === 'jpeg' ? 'jpg' : 'png';
+    return {
+      path: `${folderName}/${stem}.${ext}`,
+      bytes: noisyBytesList[idx],
+    };
+  });
+}
+
+interface DirectoryPickerHandle {
+  getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<DirectoryPickerHandle>;
+  getFileHandle(name: string, options?: { create?: boolean }): Promise<{
+    createWritable(): Promise<{
+      write(data: FileData): Promise<void>;
+      close(): Promise<void>;
+    }>;
+  }>;
+}
+
+/**
+ * Streams the virtual file tree directly into a user-selected local folder via File System Access API.
+ */
+export async function writeDatasetToDirectory(
+  rootHandle: DirectoryPickerHandle,
+  files: VirtualFileEntry[],
+  onProgress?: (written: number, total: number) => void,
+): Promise<void> {
+  const dirCache = new Map<string, DirectoryPickerHandle>();
+  dirCache.set('', rootHandle);
+
+  async function ensureDir(dirPath: string): Promise<DirectoryPickerHandle> {
+    const cached = dirCache.get(dirPath);
+    if (cached) return cached;
+    const parts = dirPath.split('/').filter(Boolean);
+    let current = rootHandle;
+    let prefix = '';
+    for (const part of parts) {
+      prefix = prefix ? `${prefix}/${part}` : part;
+      let next = dirCache.get(prefix);
+      if (!next) {
+        next = await current.getDirectoryHandle(part, { create: true });
+        dirCache.set(prefix, next);
+      }
+      current = next;
+    }
+    return current;
+  }
+
+  for (let i = 0; i < files.length; i++) {
+    const entry = files[i];
+    const segments = entry.path.split('/').filter(Boolean);
+    const fileName = segments.pop()!;
+    const folderPath = segments.join('/');
+    const folder = await ensureDir(folderPath);
+    const fileHandle = await folder.getFileHandle(fileName, { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(entry.bytes);
+    await writable.close();
+    onProgress?.(i + 1, files.length);
+  }
+}
