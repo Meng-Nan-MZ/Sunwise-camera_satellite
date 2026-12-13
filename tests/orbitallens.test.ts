@@ -327,6 +327,7 @@ test('Phase 2 Priority 1 & 4: Concise exporter & decoupled clean/noisy rules', (
     cleanSamples,
     'medium',
     [new Uint8Array([9]), new Uint8Array([10])],
+    new Map(cleanSamples.map((s, i) => [s.id, String(i).padStart(6, '0') + '.png'])),
   );
   assert.deepEqual(
     incrementalOnly.map((f) => f.path),
@@ -609,6 +610,60 @@ test('OpenCV / SPEED+ 6-DoF camera-frame pose reprojects 3D keypoints to < 0.01 
 
     const kp = proj.keypoints[i];
     assert.ok(Math.hypot(uReproj - kp.u, vReproj - kp.v) < 0.01);
+  }
+});
+
+test('Gallery and both layouts agree on class splits, regardless of order or repeated batches', () => {
+  const samples = Array.from({ length: 10 }, (_, i) => ({
+    ...makeMockSample(i, 'hubble', 'Hubble'),
+    cleanSha256: String(i % 5).padStart(64, '0'),
+  }));
+  // Fresh IDs, identical originals in the repeated batch.
+  for (let i = 5; i < 10; i++) samples[i].cleanBlob = samples[i - 5].cleanBlob;
+  samples[2].imageFormat = 'jpeg';
+  samples[7].imageFormat = 'jpeg';
+  const gallery = planDatasetSplit([...samples].reverse(), 0.6);
+  const val = new Set(gallery.valSamples.map(s => s.id));
+  assert.equal(val.size, 4);
+  for (let i = 0; i < 5; i++) assert.equal(val.has(samples[i].id), val.has(samples[i + 5].id));
+  const layouts = [
+    buildConciseDatasetFiles(samples, { trainSplitRatio: 0.6 }),
+    buildDatasetFiles(samples, 0.6),
+  ];
+  for (const files of layouts) {
+    const data = new Map(files.map(f => [f.path, f.bytes]));
+    const read = (name: string) => new TextDecoder().decode(data.get(name) as Uint8Array);
+    for (const name of data.keys()) {
+      if (!name.endsWith('.yaml')) continue;
+      assert.match(read(name), /^train: train\.txt$/m);
+      assert.match(read(name), /^val: val\.txt$/m);
+    }
+    const seen = new Set<string>();
+    for (const split of ['train', 'val']) {
+      const paths = read(split + '.txt').trim().split('\n');
+      assert.equal(paths.length, split === 'val' ? 4 : 6);
+      for (const path of paths) {
+        assert.ok(path.startsWith('./images/'));
+        assert.ok(!seen.has(path));
+        seen.add(path);
+        const blob = data.get(path.slice(2));
+        assert.ok(blob);
+        const sample = samples.find(s => s.cleanBlob === blob)!;
+        assert.equal(val.has(sample.id), split === 'val');
+      }
+    }
+    assert.equal(seen.size, samples.length);
+  }
+});
+
+test('A class with a single unique image never validates against its own training data', () => {
+  const sample = makeMockSample(1, 'hubble', 'Hubble');
+  for (const files of [buildDatasetFiles([sample]), buildConciseDatasetFiles([sample])]) {
+    const val = files.find(f => f.path === 'val.txt');
+    assert.ok(val);
+    assert.equal(val.bytes.length, 0);
+    const yaml = files.find(f => f.path === 'data.yaml')!;
+    assert.match(new TextDecoder().decode(yaml.bytes as Uint8Array), /^val: val\.txt$/m);
   }
 });
 

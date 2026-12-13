@@ -151,7 +151,10 @@ export class ImagePipeline {
     const cleanBlob = await encodeCanvas(work, p.mime, 0.95);
 
     let noisyBlob: Blob | undefined;
-    if (p.noise !== 'none' && pixels) {
+    if (p.noise !== 'none' && p.mime === 'image/jpeg') {
+      // JPEG is lossy. Apply noise to the same decoded reference used by incremental exports.
+      noisyBlob = (await this.renoise({ ...p, cleanBlob, wantThumb: false })).noisyBlob;
+    } else if (p.noise !== 'none' && pixels) {
       applyNoiseToCleanImageData(pixels, p.colorMode, p.noise, p.seed);
       ctx.putImageData(pixels, 0, 0);
       noisyBlob = await encodeCanvas(work, p.mime, 0.95);

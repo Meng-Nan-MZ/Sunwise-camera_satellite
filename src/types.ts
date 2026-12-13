@@ -197,6 +197,8 @@ export interface CapturedSample {
    * Object URLs are created directly from these Blobs; export reads them lazily.
    */
   cleanBlob: Blob;
+  /** Encoded clean image fingerprint. Repeated captures stay in the same split. */
+  cleanSha256?: string;
   cleanUrl: string;
   /** Optional noisy encoded image (undefined when noisePreset === 'none') */
   noisyBlob?: Blob;

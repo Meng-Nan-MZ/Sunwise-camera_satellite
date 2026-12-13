@@ -39,8 +39,7 @@ const KEYPOINT_NAMES = [
 ] as const;
 
 /**
- * Extracts all mesh vertices in the root Object3D's coordinate space into a contiguous Float32Array
- * so 2D/OBB bounding-box projection runs in <0.4ms per frame without traversing Three.js scene graphs.
+ * Flatten mesh vertices into the root Object3D's coordinates once, outside the frame loop.
  */
 export function extractModelGeometry(root: THREE.Object3D): ExtractedModelGeometry {
   root.updateMatrixWorld(true);
@@ -216,9 +215,31 @@ export function computeConvexHull2D(points: Pt2D[]): Pt2D[] {
   return lower.concat(upper);
 }
 
-/**
- * Computes the exact Minimum-Area 2D Oriented Bounding Box (YOLO-OBB) via Rotating Calipers on the 2D Convex Hull.
- */
+// Clamping each rotated corner separately would turn a rectangle into an arbitrary
+// quadrilateral. Use an in-frame axis-aligned enclosure for clipped/degenerate cases.
+function axisAlignedOBB(
+  box: Pick<BoundingBox2D, 'xmin' | 'ymin' | 'xmax' | 'ymax'>,
+  imgWidth: number,
+  imgHeight: number,
+): OrientedBox2D {
+  const { xmin, ymin, xmax, ymax } = box;
+  const left = Math.floor((xmin / imgWidth) * 1e6) / 1e6;
+  const top = Math.floor((ymin / imgHeight) * 1e6) / 1e6;
+  const right = Math.ceil((xmax / imgWidth) * 1e6) / 1e6;
+  const bottom = Math.ceil((ymax / imgHeight) * 1e6) / 1e6;
+  return {
+    corners: [[xmin, ymin], [xmax, ymin], [xmax, ymax], [xmin, ymax]],
+    cornersNorm: [left, top, right, top, right, bottom, left, bottom],
+    cx: Number(((xmin + xmax) / 2).toFixed(2)),
+    cy: Number(((ymin + ymax) / 2).toFixed(2)),
+    width: Number((xmax - xmin).toFixed(2)),
+    height: Number((ymax - ymin).toFixed(2)),
+    angleDeg: 0,
+    areaRatio: Number((((xmax - xmin) * (ymax - ymin)) / (imgWidth * imgHeight)).toFixed(5)),
+  };
+}
+
+/** Test every convex hull edge as a possible axis of the minimum-area rectangle. */
 export function computeMinimumAreaOBB(
   points: Pt2D[],
   imgWidth: number,
@@ -228,34 +249,7 @@ export function computeMinimumAreaOBB(
   if (points.length === 0 || !fallbackBBox) return null;
 
   const hull = computeConvexHull2D(points);
-  if (hull.length < 3) {
-    const { xmin, ymin, xmax, ymax, areaRatio } = fallbackBBox;
-    const corners: OrientedBox2D['corners'] = [
-      [xmin, ymin],
-      [xmax, ymin],
-      [xmax, ymax],
-      [xmin, ymax],
-    ];
-    return {
-      corners,
-      cornersNorm: [
-        Number((xmin / imgWidth).toFixed(6)),
-        Number((ymin / imgHeight).toFixed(6)),
-        Number((xmax / imgWidth).toFixed(6)),
-        Number((ymin / imgHeight).toFixed(6)),
-        Number((xmax / imgWidth).toFixed(6)),
-        Number((ymax / imgHeight).toFixed(6)),
-        Number((xmin / imgWidth).toFixed(6)),
-        Number((ymax / imgHeight).toFixed(6)),
-      ],
-      cx: Number(((xmin + xmax) / 2).toFixed(2)),
-      cy: Number(((ymin + ymax) / 2).toFixed(2)),
-      width: Number((xmax - xmin).toFixed(2)),
-      height: Number((ymax - ymin).toFixed(2)),
-      angleDeg: 0,
-      areaRatio,
-    };
-  }
+  if (hull.length < 3) return axisAlignedOBB(fallbackBBox, imgWidth, imgHeight);
 
   let bestArea = Infinity;
   let bestUx = 1;
@@ -293,7 +287,7 @@ export function computeMinimumAreaOBB(
       if (pn > maxN) maxN = pn;
     }
 
-    const area = Math.max(1, maxU - minU) * Math.max(1, maxN - minN);
+    const area = (maxU - minU) * (maxN - minN);
     if (area < bestArea) {
       bestArea = area;
       bestUx = ux;
@@ -305,12 +299,15 @@ export function computeMinimumAreaOBB(
     }
   }
 
+  if (!Number.isFinite(bestArea) || bestArea <= 0) {
+    return axisAlignedOBB(fallbackBBox, imgWidth, imgHeight);
+  }
   const nx = -bestUy;
   const ny = bestUx;
 
   const makeCorner = (uProj: number, nProj: number): [number, number] => [
-    Number((bestUx * uProj + nx * nProj).toFixed(2)),
-    Number((bestUy * uProj + ny * nProj).toFixed(2)),
+    bestUx * uProj + nx * nProj,
+    bestUy * uProj + ny * nProj,
   ];
 
   const corners: OrientedBox2D['corners'] = [
@@ -320,17 +317,22 @@ export function computeMinimumAreaOBB(
     makeCorner(bestMinU, bestMaxN),
   ];
 
-  const clamp01 = (v: number) => Number(Math.max(0, Math.min(1, v)).toFixed(6));
-  const cornersNorm: OrientedBox2D['cornersNorm'] = [
-    clamp01(corners[0][0] / imgWidth),
-    clamp01(corners[0][1] / imgHeight),
-    clamp01(corners[1][0] / imgWidth),
-    clamp01(corners[1][1] / imgHeight),
-    clamp01(corners[2][0] / imgWidth),
-    clamp01(corners[2][1] / imgHeight),
-    clamp01(corners[3][0] / imgWidth),
-    clamp01(corners[3][1] / imgHeight),
+  // YOLO writes six decimals. Expand only the serialized rectangle by the
+  // worst-case Euclidean rounding error so quantization cannot cut off a tip.
+  const pad = Math.hypot(imgWidth, imgHeight) * 0.5e-6;
+  const padded = [
+    makeCorner(bestMinU - pad, bestMinN - pad),
+    makeCorner(bestMaxU + pad, bestMinN - pad),
+    makeCorner(bestMaxU + pad, bestMaxN + pad),
+    makeCorner(bestMinU - pad, bestMaxN + pad),
   ];
+  if (padded.some(([x, y]) => x < 0 || x > imgWidth || y < 0 || y > imgHeight)) {
+    return axisAlignedOBB(fallbackBBox, imgWidth, imgHeight);
+  }
+  const cornersNorm = padded.flatMap(([x, y]) => [
+    Number((x / imgWidth).toFixed(6)),
+    Number((y / imgHeight).toFixed(6)),
+  ]) as OrientedBox2D['cornersNorm'];
 
   const w = bestMaxU - bestMinU;
   const h = bestMaxN - bestMinN;
@@ -661,12 +663,15 @@ export function projectTargetAnnotations(
 
   const verts = geom.vertices;
   const step = Math.max(1, Math.floor(stride)) * 3;
-  // Subsample slightly for convex hull input when stride===1 on huge meshes (>8,000 verts)
-  const hullStride = Math.max(1, Math.floor(verts.length / 3 / 2400));
+  // The hull of a union equals the hull of the individual hulls. Reduce
+  // consecutive blocks exactly and reuse their point objects on large meshes.
+  // Only the viewfinder requests a stride > 1; capture examines every vertex.
+  const blockSize = 4096;
+  const block: Pt2D[] = [];
+  let blockLength = 0;
   const projectedPts: Pt2D[] = [];
-  let vIdx = 0;
 
-  for (let i = 0; i < verts.length; i += step, vIdx++) {
+  for (let i = 0; i < verts.length; i += step) {
     const x = verts[i];
     const y = verts[i + 1];
     const z = verts[i + 2];
@@ -688,15 +693,19 @@ export function projectTargetAnnotations(
     if (u > maxX) maxX = u;
     if (v > maxY) maxY = v;
 
-    if (vIdx % hullStride === 0) {
-      projectedPts.push({
-        x: Math.max(0, Math.min(width, u)),
-        y: Math.max(0, Math.min(height, v)),
-      });
+    const point = (block[blockLength] ??= { x: 0, y: 0 });
+    point.x = u;
+    point.y = v;
+    blockLength++;
+    if (blockLength === blockSize) {
+      for (const p of computeConvexHull2D(block)) projectedPts.push({ x: p.x, y: p.y });
+      blockLength = 0;
     }
   }
+  for (let i = 0; i < blockLength; i++) projectedPts.push(block[i]);
 
   let bbox: BoundingBox2D | null = null;
+  let obb: OrientedBox2D | null = null;
   if (projectedPts.length > 0 && maxX > 0 && maxY > 0 && minX < width && minY < height) {
     const xmin = Math.max(0, Math.min(width, minX));
     const ymin = Math.max(0, Math.min(height, minY));
@@ -716,10 +725,14 @@ export function projectTargetAnnotations(
         hNorm: Number((boxH / height).toFixed(6)),
         areaRatio: Number(((boxW * boxH) / (width * height)).toFixed(5)),
       };
+      // Keep the original pixel coordinates for enclosure, before AABB display rounding.
+      const bounds = { ...bbox, xmin, ymin, xmax, ymax };
+      const clipped = minX < 0 || minY < 0 || maxX > width || maxY > height;
+      obb = clipped
+        ? axisAlignedOBB(bounds, width, height)
+        : computeMinimumAreaOBB(projectedPts, width, height, bounds);
     }
   }
-
-  const obb = bbox ? computeMinimumAreaOBB(projectedPts, width, height, bbox) : null;
 
   const keypoints: Keypoint2D[] = geom.keypoints3D.map(({ name, point }) => {
     const camPt = point.clone().applyMatrix4(modelView);

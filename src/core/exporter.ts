@@ -1,4 +1,6 @@
 import type { CapturedSample, NoisePreset } from '../types.ts';
+import { existingNoiseFiles } from './noiseManifest.ts';
+export { withConciseManifest, verifyIncrementalTarget } from './noiseManifest.ts';
 import {
   LEFT_HANDED_CAMERA_COORD_INFO,
   LEFT_HANDED_WORLD_COORD_INFO,
@@ -28,7 +30,7 @@ export function planDatasetSplit(
   samples: CapturedSample[],
   trainSplitRatio: number,
 ): DatasetSplitPlan {
-  const ratio = Math.max(0.5, Math.min(0.95, trainSplitRatio));
+  const ratio = Number.isFinite(trainSplitRatio) ? Math.max(0.5, Math.min(0.95, trainSplitRatio)) : 0.8;
   const byModel = new Map<string, CapturedSample[]>();
   const modelNames = new Map<string, string>();
   const negativeSamples: CapturedSample[] = [];
@@ -58,32 +60,47 @@ export function planDatasetSplit(
   const trainSamples: CapturedSample[] = [];
   const valSamples: CapturedSample[] = [];
 
-  for (const modelId of sortedModelIds) {
-    const group = byModel.get(modelId)!;
-    if (group.length === 1) {
-      trainSamples.push(group[0]);
-    } else {
-      const valCount = Math.max(1, Math.round(group.length * (1 - ratio)));
-      const trainCount = group.length - valCount;
-      for (let i = 0; i < group.length; i++) {
-        if (i < trainCount) trainSamples.push(group[i]);
-        else valSamples.push(group[i]);
-      }
-    }
+  // Content hashes disperse sequential trajectory frames and keep repeated captures together.
+  // Legacy in-memory samples without a hash still have a stable identity across UI/exports.
+  const key = (s: CapturedSample) => s.cleanSha256 ?? 'id:' + s.id;
+  const ownership = new Map<string, string | null>();
+  for (const s of samples) {
+    const owner = s.isNegative ? 'negative' : 'model:' + s.modelId;
+    const previous = ownership.get(key(s));
+    ownership.set(key(s), previous === undefined || previous === owner ? owner : null);
   }
-
-  if (negativeSamples.length === 1) {
-    trainSamples.push(negativeSamples[0]);
-  } else if (negativeSamples.length > 1) {
-    const negVal = Math.max(1, Math.round(negativeSamples.length * (1 - ratio)));
-    const negTrain = negativeSamples.length - negVal;
-    for (let i = 0; i < negativeSamples.length; i++) {
-      if (i < negTrain) trainSamples.push(negativeSamples[i]);
-      else valSamples.push(negativeSamples[i]);
+  const splitGroup = (group: CapturedSample[]) => {
+    const keys = new Set(group.map(key));
+    // An image with conflicting class assignments must never straddle the two sets.
+    const eligible = [...keys].filter(k => ownership.get(k) !== null).sort();
+    const count = Math.min(keys.size - 1, Math.max(1, Math.round(keys.size * (1 - ratio))));
+    const validation = new Set(eligible.slice(0, count));
+    for (const sample of group) {
+      (validation.has(key(sample)) ? valSamples : trainSamples).push(sample);
     }
-  }
+  };
+  for (const modelId of sortedModelIds) splitGroup(byModel.get(modelId)!);
+  if (negativeSamples.length) splitGroup(negativeSamples);
 
   return { classes, classIndexByModelId, trainSamples, valSamples };
+}
+
+// Explicit lists also exclude stale files left in a previously used export directory.
+function splitFiles(train: string[], val: string[]): VirtualFileEntry[] {
+  const list = (paths: string[]) => utf8(paths.map(path => './' + path + '\n').join(''));
+  return [
+    { path: 'train.txt', bytes: list(train) },
+    { path: 'val.txt', bytes: list(val) },
+  ];
+}
+
+function splitConfig(plan: DatasetSplitPlan): string[] {
+  return [
+    'path: .',
+    'train: train.txt',
+    'val: val.txt',
+    ...(plan.valSamples.length ? [] : ['# 验证集为空。请补充不同样本并重新导出后再训练。']),
+  ];
 }
 
 function buildCocoAnnotations(
@@ -208,6 +225,8 @@ function buildTrainPythonScript(): string {
     '    args = parser.parse_args()',
     '',
     '    root = Path(__file__).resolve().parent.parent',
+    '    if not (root / "val.txt").read_text(encoding="utf-8").strip():',
+    '        parser.error("Validation set is empty. Capture distinct samples and export again.")',
     '    yaml_name, src_labels_name, default_weights = TASK_MAP[args.task]',
     '    weights = args.model or default_weights',
     '',
@@ -324,14 +343,12 @@ export function buildDatasetFiles(
     .map((c) => `  ${c.id}: ${c.modelId} # ${c.name}`)
     .join('\n');
 
-  const valPath = plan.valSamples.length > 0 ? 'images/val' : 'images/train';
+  const paths: Record<'train' | 'val', string[]> = { train: [], val: [] };
 
   const makeYaml = (headerComment: string, extraLines: string[] = []) =>
     [
       headerComment,
-      'path: .',
-      'train: images/train',
-      `val: ${valPath}`,
+      ...splitConfig(plan),
       ...extraLines,
       `nc: ${effectiveClasses.length}`,
       'names:',
@@ -384,6 +401,7 @@ export function buildDatasetFiles(
       const ext = sample.imageFormat === 'jpeg' ? 'jpg' : 'png';
       const stem = `${sample.modelId}_${String(idx + 1).padStart(5, '0')}`;
       const imgPath = `images/${split}/${stem}.${ext}`;
+      paths[split].push(imgPath);
 
       files.push({ path: imgPath, bytes: sample.cleanBlob });
       if (sample.noisePreset !== 'none' && sample.noisyBlob) {
@@ -501,6 +519,7 @@ export function buildDatasetFiles(
 
   emitSubset(plan.trainSamples, 'train');
   emitSubset(plan.valSamples, 'val');
+  files.push(...splitFiles(paths.train, paths.val));
 
   files.push({
     path: 'annotations/instances_train.json',
@@ -542,7 +561,7 @@ export function buildDatasetFiles(
   });
 
   const summary = {
-    generator: 'OrbitalLens Studio v2.0.0',
+    generator: 'OrbitalLens Studio v1.0.1',
     exported_at: new Date().toISOString(),
     total_samples: samples.length,
     train_samples: plan.trainSamples.length,
@@ -560,7 +579,7 @@ export function buildDatasetFiles(
   files.push({ path: 'scripts/visualize_gt.py', bytes: utf8(buildVisualizePythonScript()) });
 
   const quickstartMd = [
-    '# OrbitalLens Studio v2.0 — 五合一空间目标视觉训练集指南',
+    '# OrbitalLens Studio v1.0.1 — 五合一空间目标视觉训练集指南',
     '',
     `- **样本总数**: ${samples.length} 张 (Train: ${plan.trainSamples.length} / Val: ${plan.valSamples.length})`,
     `- **目标类别数**: ${plan.classes.length} 类 (${plan.classes.map((c) => c.name).join('、')})`,
@@ -598,6 +617,7 @@ export function buildDatasetFiles(
 }
 
 export interface ConciseExportOptions {
+  trainSplitRatio?: number;
   /** Additional decoupled noise packs synthesized from cleanBlob, keyed by tier ('low' | 'medium' | 'high') */
   extraNoisePacks?: Partial<Record<Exclude<NoisePreset, 'none'>, FileData[]>>;
 }
@@ -618,13 +638,17 @@ export function buildConciseDatasetFiles(
     throw new Error('当前数据集为空，请先快门拍摄或批量合成样本。');
   }
 
-  const plan = planDatasetSplit(samples, 0.8);
+  const plan = planDatasetSplit(samples, options.trainSplitRatio ?? 0.8);
   const effectiveClasses =
     plan.classes.length > 0
       ? plan.classes
       : [{ id: 0, modelId: 'spacecraft', name: '空间目标' }];
 
   const files: VirtualFileEntry[] = [];
+
+  const valIds = new Set(plan.valSamples.map(s => s.id));
+  const trainPaths: string[] = [];
+  const valPaths: string[] = [];
 
   const namesYaml = effectiveClasses
     .map((c) => `  ${c.id}: ${c.modelId} # ${c.name}`)
@@ -635,9 +659,7 @@ export function buildConciseDatasetFiles(
     bytes: utf8(
       [
         '# OrbitalLens Studio — 简洁标准目录结构 (images / labels / poses 一一对应)',
-        'path: .',
-        'train: images',
-        'val: images',
+        ...splitConfig(plan),
         `nc: ${effectiveClasses.length}`,
         'names:',
         namesYaml,
@@ -651,10 +673,8 @@ export function buildConciseDatasetFiles(
     bytes: utf8(effectiveClasses.map((c) => c.modelId).join('\n') + '\n'),
   });
 
-  const extraTiers = Object.entries(options.extraNoisePacks ?? {}).filter(
-    (entry): entry is [Exclude<NoisePreset, 'none'>, FileData[]] =>
-      Array.isArray(entry[1]) && entry[1].length === samples.length,
-  );
+  const extraTiers = Object.entries(options.extraNoisePacks ?? {});
+  for (const [tier, pack] of extraTiers) validateNoisePack(tier, pack, samples.length);
 
   samples.forEach((sample, idx) => {
     const stem = String(idx).padStart(6, '0');
@@ -662,8 +682,10 @@ export function buildConciseDatasetFiles(
     const classId = plan.classIndexByModelId.get(sample.modelId) ?? 0;
 
     // 1. Clean reference image (`images/000000.png`)
+    const imagePath = `images/${stem}.${ext}`;
+    (valIds.has(sample.id) ? valPaths : trainPaths).push(imagePath);
     files.push({
-      path: `images/${stem}.${ext}`,
+      path: imagePath,
       bytes: sample.cleanBlob,
     });
 
@@ -677,7 +699,6 @@ export function buildConciseDatasetFiles(
 
     // 3. Optional multi-tier noise packs reusing the exact same clean image (`images_noisy_low/`, etc.)
     for (const [tier, pack] of extraTiers) {
-      if (tier === sample.noisePreset && sample.noisyBlob) continue;
       files.push({
         path: `images_noisy_${tier}/${stem}.${ext}`,
         bytes: pack[idx],
@@ -713,7 +734,17 @@ export function buildConciseDatasetFiles(
     });
   });
 
+  files.push(...splitFiles(trainPaths, valPaths));
   return files;
+}
+
+function validateNoisePack(tier: string, pack: FileData[], count: number) {
+  if (!['low', 'medium', 'high'].includes(tier) || !Array.isArray(pack) || pack.length !== count)
+    throw new Error('附加噪声档位或图片数量不正确，请重新生成。');
+  for (const data of pack) {
+    const size = data instanceof Blob ? data.size : data instanceof Uint8Array ? data.byteLength : 0;
+    if (!size) throw new Error('存在缺失的噪声图片，请重新生成。');
+  }
 }
 
 /**
@@ -725,13 +756,18 @@ export function buildIncrementalNoiseFiles(
   samples: CapturedSample[],
   tier: Exclude<NoisePreset, 'none'>,
   noisyBytesList: FileData[],
-  folderName = `images_noisy_${tier}`,
+  targets: ReadonlyMap<string, string>,
 ): VirtualFileEntry[] {
+  validateNoisePack(tier, noisyBytesList, samples.length);
+  const used = new Set<string>();
   return samples.map((sample, idx) => {
-    const stem = String(idx).padStart(6, '0');
-    const ext = sample.imageFormat === 'jpeg' ? 'jpg' : 'png';
+    const name = targets?.get(sample.id);
+    if (!name || !/^\d{6,}\.(png|jpg)$/.test(name) || used.has(name) ||
+        !name.endsWith(sample.imageFormat === 'jpeg' ? '.jpg' : '.png'))
+      throw new Error('未能唯一匹配原图文件名，请先核对简洁版样本清单。');
+    used.add(name);
     return {
-      path: `${folderName}/${stem}.${ext}`,
+      path: `images_noisy_${tier}/${name}`,
       bytes: noisyBytesList[idx],
     };
   });
@@ -740,6 +776,7 @@ export function buildIncrementalNoiseFiles(
 interface DirectoryPickerHandle {
   getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<DirectoryPickerHandle>;
   getFileHandle(name: string, options?: { create?: boolean }): Promise<{
+    getFile(): Promise<Blob>;
     createWritable(): Promise<{
       write(data: FileData): Promise<void>;
       close(): Promise<void>;
@@ -755,6 +792,8 @@ export async function writeDatasetToDirectory(
   files: VirtualFileEntry[],
   onProgress?: (written: number, total: number) => void,
 ): Promise<void> {
+  const incremental = files.every(({ path }) => path.startsWith('images_noisy_'));
+  const unchanged = incremental ? await existingNoiseFiles(rootHandle, files) : undefined;
   const dirCache = new Map<string, DirectoryPickerHandle>();
   dirCache.set('', rootHandle);
 
@@ -778,6 +817,10 @@ export async function writeDatasetToDirectory(
 
   for (let i = 0; i < files.length; i++) {
     const entry = files[i];
+    if (unchanged?.has(entry.path)) {
+      onProgress?.(i + 1, files.length);
+      continue;
+    }
     const segments = entry.path.split('/').filter(Boolean);
     const fileName = segments.pop()!;
     const folderPath = segments.join('/');

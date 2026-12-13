@@ -40,6 +40,8 @@ import {
   interpolateTrajectoryWaypoints,
 } from './poseTruth.ts';
 import { runReadout, runRenoise } from './workerClient.ts';
+import { sha256Hex, tierNoiseSeed } from './noiseManifest.ts';
+export { tierNoiseSeed };
 
 /** Max frames whose readout/encode may run in the worker while the next frame renders. */
 const MAX_FRAMES_IN_FLIGHT = 2;
@@ -327,10 +329,31 @@ export interface CaptureFrameOptions {
 }
 
 export interface BatchProgressInfo {
+  /** Number of processed frames, including rejected positives. */
   completed: number;
+  skipped: number;
   total: number;
   currentModelName: string;
   samplesPerSec: number;
+}
+
+/** A geometry/visibility rejection can be skipped. Rendering and I/O failures must propagate. */
+export class InvisibleTargetError extends Error {}
+
+export function visibleTargetAnnotations(
+  projected: Pick<ReturnType<typeof projectTargetAnnotations>, 'bbox' | 'obb'>,
+  rgba: Uint8ClampedArray,
+  resolution: number,
+) {
+  const { bbox, obb } = projected;
+  if (!bbox || !obb) {
+    throw new InvisibleTargetError('目标在画外或投影宽高不足 1 像素，请缩短距离或增大焦距。');
+  }
+  const mask = extractMaskPolygon(rgba, resolution, resolution, bbox);
+  if (mask.foregroundPixels < 4) {
+    throw new InvisibleTargetError('目标可见像素不足 4 个，请调整距离、焦距或构图。');
+  }
+  return { bbox, obb, ...mask };
 }
 
 /**
@@ -495,55 +518,15 @@ export class OrbitalCaptureEngine {
 
     // Project exact full-resolution (stride = 1) 2D tight AABB, 2D Minimum-Area OBB, and 9 3D-OBB keypoints
     const projected = projectTargetAnnotations(asset.geometry, targetGroup, camera, res, res, 1);
-    const fallbackBox = projected.bbox ?? {
-      xmin: res * 0.25,
-      ymin: res * 0.25,
-      xmax: res * 0.75,
-      ymax: res * 0.75,
-      cxNorm: 0.5,
-      cyNorm: 0.5,
-      wNorm: 0.5,
-      hNorm: 0.5,
-      areaRatio: 0.25,
-    };
-
-    const fallbackObb: OrientedBox2D = projected.obb ?? {
-      corners: [
-        [fallbackBox.xmin, fallbackBox.ymin],
-        [fallbackBox.xmax, fallbackBox.ymin],
-        [fallbackBox.xmax, fallbackBox.ymax],
-        [fallbackBox.xmin, fallbackBox.ymax],
-      ],
-      cornersNorm: [
-        fallbackBox.xmin / res,
-        fallbackBox.ymin / res,
-        fallbackBox.xmax / res,
-        fallbackBox.ymin / res,
-        fallbackBox.xmax / res,
-        fallbackBox.ymax / res,
-        fallbackBox.xmin / res,
-        fallbackBox.ymax / res,
-      ],
-      cx: (fallbackBox.xmin + fallbackBox.xmax) / 2,
-      cy: (fallbackBox.ymin + fallbackBox.ymax) / 2,
-      width: fallbackBox.xmax - fallbackBox.xmin,
-      height: fallbackBox.ymax - fallbackBox.ymin,
-      angleDeg: 0,
-      areaRatio: fallbackBox.areaRatio,
-    };
 
     // Extract exact silhouette polygon (for YOLO-Seg & COCO) + foreground pixel occupancy from WebGL alpha
     const mCtx = maskCanvas.getContext('2d', { willReadFrequently: true })!;
     mCtx.clearRect(0, 0, res, res);
     mCtx.drawImage(renderer.domElement, 0, 0);
     const rawRgba = mCtx.getImageData(0, 0, res, res);
-    const { polygonNorm, foregroundPixels } = extractMaskPolygon(
-      rawRgba.data,
-      res,
-      res,
-      fallbackBox,
-    );
-    const foregroundRatio = Number((foregroundPixels / (res * res)).toFixed(5));
+    const { bbox, obb, polygonNorm, foregroundPixels } =
+      visibleTargetAnnotations(projected, rawRgba.data, res);
+    const foregroundRatio = foregroundPixels / (res * res);
     // Ownership of the (already fully consumed) RGBA copy moves to the worker for mask encoding.
     const maskRgba = opts.includeMask ? (rawRgba.data.buffer as ArrayBuffer) : undefined;
 
@@ -599,7 +582,7 @@ export class OrbitalCaptureEngine {
       colorMode: opts.colorMode,
       exposureScale: opts.exposureScale,
       noise: opts.noise,
-      seed: opts.seed,
+      seed: tierNoiseSeed(opts.seed, opts.noise),
       mime,
       maskRgba,
     });
@@ -631,7 +614,8 @@ export class OrbitalCaptureEngine {
     };
     const keypoints = projected.keypoints;
 
-    const done = readout.then((out): CapturedSample => {
+    const done = readout.then(async (out): Promise<CapturedSample> => {
+      const cleanSha256 = await sha256Hex(out.cleanBlob);
       const cleanUrl = URL.createObjectURL(out.cleanBlob);
       const noisyUrl = out.noisyBlob ? URL.createObjectURL(out.noisyBlob) : undefined;
       return {
@@ -646,6 +630,7 @@ export class OrbitalCaptureEngine {
         imageUrl: noisyUrl ?? cleanUrl,
         thumbUrl: URL.createObjectURL(out.thumbBlob),
         cleanBlob: out.cleanBlob,
+        cleanSha256,
         cleanUrl,
         noisyBlob: out.noisyBlob,
         noisyUrl,
@@ -654,8 +639,8 @@ export class OrbitalCaptureEngine {
         exposureScale: opts.exposureScale,
         maskBlob: out.maskBlob,
         maskUrl: out.maskBlob ? URL.createObjectURL(out.maskBlob) : undefined,
-        bbox: fallbackBox,
-        obb: fallbackObb,
+        bbox,
+        obb,
         segmentationNorm: polygonNorm,
         foregroundRatio,
         keypoints,
@@ -706,7 +691,7 @@ export class OrbitalCaptureEngine {
       colorMode: opts.colorMode,
       exposureScale: opts.exposureScale,
       noise: opts.noise,
-      seed: opts.seed,
+      seed: tierNoiseSeed(opts.seed, opts.noise),
       mime,
       maskRgba: opts.includeMask ? 'blank' : undefined,
     });
@@ -740,7 +725,8 @@ export class OrbitalCaptureEngine {
       areaRatio: 0,
     };
 
-    const done = readout.then((out): CapturedSample => {
+    const done = readout.then(async (out): Promise<CapturedSample> => {
+      const cleanSha256 = await sha256Hex(out.cleanBlob);
       const cleanUrl = URL.createObjectURL(out.cleanBlob);
       const noisyUrl = out.noisyBlob ? URL.createObjectURL(out.noisyBlob) : undefined;
       return {
@@ -756,6 +742,7 @@ export class OrbitalCaptureEngine {
         imageUrl: noisyUrl ?? cleanUrl,
         thumbUrl: URL.createObjectURL(out.thumbBlob),
         cleanBlob: out.cleanBlob,
+        cleanSha256,
         cleanUrl,
         noisyBlob: out.noisyBlob,
         noisyUrl,
@@ -806,13 +793,16 @@ export class OrbitalCaptureEngine {
     signal: AbortSignal,
     onSamplesBatch: (batch: CapturedSample[]) => void,
     onProgress: (info: BatchProgressInfo) => void,
-  ): Promise<void> {
-    if (models.length === 0) return;
+  ): Promise<{ captured: number; skipped: number }> {
+    if (models.length === 0) return { captured: 0, skipped: 0 };
+    if (!Number.isInteger(config.samplesPerModel) || config.samplesPerModel < 1 || config.samplesPerModel > 1000) {
+      throw new Error('每款采集张数应为 1 到 1000 的整数。');
+    }
 
     const rng = new SeededRandom(config.seed);
     const positiveTotal = models.length * config.samplesPerModel;
-    const negTotal = Math.round(positiveTotal * Math.max(0, Math.min(0.3, config.negativeRatio ?? 0)));
-    const total = positiveTotal + negTotal;
+    const negativeRatio = Math.max(0, Math.min(0.3, config.negativeRatio ?? 0));
+    let total = positiveTotal + Math.round(positiveTotal * negativeRatio);
     const minDist = Math.min(config.distanceRangeKm[0], config.distanceRangeKm[1]);
     const maxDist = Math.max(config.distanceRangeKm[0], config.distanceRangeKm[1]);
     const minEl = Math.min(config.sunElevationRange[0], config.sunElevationRange[1]);
@@ -832,7 +822,8 @@ export class OrbitalCaptureEngine {
     const haltonOffsetV = rng.next();
 
     let completed = 0;
-    /** Frames handed to the renderer so far (drives sample indices + Halton sequence deterministically). */
+    let skipped = 0;
+    /** Accepted frames, including those still being encoded. */
     let issued = 0;
     const startedAt = performance.now();
     let lastFlushAt = startedAt;
@@ -848,10 +839,8 @@ export class OrbitalCaptureEngine {
       }
     };
 
-    const settle = async (job: { done: Promise<CapturedSample>; label: string }) => {
-      const sample = await job.done;
+    const report = async (label: string) => {
       completed++;
-      pendingBatch.push(sample);
 
       const now = performance.now();
       if (now - lastFlushAt >= 120 || completed === total) {
@@ -861,7 +850,8 @@ export class OrbitalCaptureEngine {
         onProgress({
           completed,
           total,
-          currentModelName: job.label,
+          skipped,
+          currentModelName: label,
           samplesPerSec: Number((completed / elapsedSec).toFixed(1)),
         });
       }
@@ -869,6 +859,11 @@ export class OrbitalCaptureEngine {
         await yieldToMain();
         lastYieldAt = performance.now();
       }
+    };
+
+    const settle = async (job: { done: Promise<CapturedSample>; label: string }) => {
+      pendingBatch.push(await job.done);
+      await report(job.label);
     };
 
     const enqueue = async (job: { done: Promise<CapturedSample>; label: string }) => {
@@ -904,7 +899,7 @@ export class OrbitalCaptureEngine {
             distanceKm = interp.distanceKm;
             if (config.maxShiftRatio > 0) {
               const [jitterX, jitterY] = sampleStratifiedShift2D(
-                startIndex + issued,
+                startIndex + issued + skipped,
                 config.maxShiftRatio,
                 haltonOffsetU,
                 haltonOffsetV,
@@ -930,7 +925,7 @@ export class OrbitalCaptureEngine {
                 : rng.range(minDist, maxDist);
 
             [shiftX, shiftY] = sampleStratifiedShift2D(
-              startIndex + issued,
+              startIndex + issued + skipped,
               config.maxShiftRatio,
               haltonOffsetU,
               haltonOffsetV,
@@ -990,7 +985,17 @@ export class OrbitalCaptureEngine {
             payloadMountEulerDeg: config.payloadMountEulerDeg,
             seed: frameSeed,
             source: 'batch',
+          }).catch((error: unknown) => {
+            if (error instanceof InvisibleTargetError) return null;
+            throw error;
           });
+          if (!staged) {
+            skipped++;
+            // Preserve the original trajectory and RNG sequence. Only accepted frames need negatives.
+            total = positiveTotal + Math.round((positiveTotal - skipped) * negativeRatio);
+            await report(model.name);
+            continue;
+          }
           await enqueue({ done: staged.done, label: model.name });
         }
       }
@@ -1003,6 +1008,7 @@ export class OrbitalCaptureEngine {
         'starfield',
         'earth_nadir',
       ];
+      const negTotal = total - positiveTotal;
       for (let n = 0; n < negTotal; n++) {
         if (signal.aborted) break;
         const backdrop: ConcreteBackdrop =
@@ -1046,6 +1052,7 @@ export class OrbitalCaptureEngine {
     } finally {
       flushPending();
     }
+    return { captured: issued, skipped };
   }
 
   dispose(): void {
@@ -1103,11 +1110,6 @@ export async function synthesizeNoisyBlobFromClean(
   return noisyBlob;
 }
 
-/** Deterministic per-tier noise seed shared by dataset re-noising and incremental noise export. */
-export function tierNoiseSeed(baseSeed: number, tier: Exclude<NoisePreset, 'none'>): number {
-  return baseSeed ^ (tier === 'low' ? 0x11 : tier === 'medium' ? 0x22 : 0x33);
-}
-
 /**
  * Re-applies a new sensor noise preset across all existing samples by reusing each sample's
  * stored lossless `cleanBlob`. Zero 3D re-rendering is performed; when `targetNoise === 'none'`,
@@ -1119,25 +1121,31 @@ export async function regenerateSamplesNoise(
   onProgress?: (done: number, total: number) => void,
 ): Promise<CapturedSample[]> {
   if (samples.length === 0) return [];
-  const updated: CapturedSample[] = new Array(samples.length);
+  // Keep all previous URLs alive until every replacement image is available.
+  const replacements: Awaited<ReturnType<typeof runRenoise>>[] = [];
 
   for (let i = 0; i < samples.length; i++) {
     const s = samples[i];
-    const { noisyBlob, thumbBlob } = await runRenoise({
+    const result = await runRenoise({
       cleanBlob: s.cleanBlob,
       res: s.resolution,
       colorMode: s.colorMode,
       noise: targetNoise,
-      seed: targetNoise === 'none' ? s.noiseSeed : tierNoiseSeed(s.noiseSeed, targetNoise),
+      seed: tierNoiseSeed(s.noiseSeed, targetNoise),
       mime: s.imageFormat === 'jpeg' ? 'image/jpeg' : 'image/png',
       wantThumb: true,
     });
+    replacements.push(result);
+    onProgress?.(i + 1, samples.length);
+  }
 
+  return samples.map((s, i) => {
+    const { noisyBlob, thumbBlob } = replacements[i];
     if (s.noisyUrl && s.noisyUrl !== s.cleanUrl) URL.revokeObjectURL(s.noisyUrl);
-    if (s.thumbUrl) URL.revokeObjectURL(s.thumbUrl);
+    if (s.thumbUrl && s.thumbUrl !== s.cleanUrl) URL.revokeObjectURL(s.thumbUrl);
 
     const noisyUrl = noisyBlob ? URL.createObjectURL(noisyBlob) : undefined;
-    updated[i] = {
+    return {
       ...s,
       noisePreset: targetNoise,
       noisyBlob,
@@ -1145,8 +1153,5 @@ export async function regenerateSamplesNoise(
       imageUrl: noisyUrl ?? s.cleanUrl,
       thumbUrl: thumbBlob ? URL.createObjectURL(thumbBlob) : s.cleanUrl,
     };
-    onProgress?.(i + 1, samples.length);
-  }
-
-  return updated;
+  });
 }

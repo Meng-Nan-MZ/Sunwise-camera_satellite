@@ -1,4 +1,11 @@
-# OrbitalLens Studio V1.0 — 空间目标视觉与姿态训练集合成工坊
+# OrbitalLens Studio V1.0.1 — 空间目标视觉与姿态训练集合成工坊
+
+## V1.0.1 采集与导出说明
+
+- 正样本的投影宽、高必须各达到 1 像素，可见前景至少有 4 个像素。手动拍摄不满足条件时会提示调整参数。批量采集跳过无效帧，保留原轨迹时序，按有效正样本数计算配套负样本数。实际张数可能少于计划值。
+- 正式采集使用全量顶点求旋转框。目标被裁切或旋转矩形无法完整落入画面时，改用覆盖画面内投影范围的轴对齐矩形。预览与批量轨迹使用同一四元数插值结果，自动旋转在预览和拖动时间轴时关闭。
+- 简洁和多任务导出都生成 `train.txt` 与 `val.txt`。程序按类别对干净图像的 SHA-256 分组，重复原图始终进入同一集合。每类至少保留一个训练组，实际比例会受重复样本、取整和类别规模影响。验证集为空时，请增加不同画面并重新导出。切勿将训练集用作验证集。
+- 简洁导出的 `sample_manifest.json` 保存样本编号、文件摘要与分档噪声种子。请在同一工作会话内向原简洁目录增量写入。重排或删除样本后保留原文件名。旧数据集没有清单、增加新样本或原始文件发生变化时，请先完整导出至新目录。增量操作会跳过相同文件并拒绝覆盖内容不同的同名噪声图。
 
 遵循 Google Chrome `modern-web-guidance` 与 Material 3 / Open Props 极简设计体系重构，专为空间非合作目标视觉感知打造的纯前端硬件加速数据集合成平台。单次采集同步输出 **YOLO11 目标检测 (Detect)**、**旋转框检测 (YOLO-OBB)**、**凹多边形实例分割 (YOLO-Seg & Mask)**、**9 关键点三维姿态估计 (YOLO-Pose)** 与 **SPEED+ 标准相机系 6-DoF 位姿真值 (OpenCV Pinhole)**。
 
@@ -30,10 +37,12 @@
 
 ## 二、导出目录结构与一键 YOLO11 训练指南
 
-导出的 ZIP 解压后即具备完整可训练目录与自动化脚本：
+选择「五合一多任务」后，ZIP 包含以下目录与脚本。
 
 ```text
 OrbitalLens_Dataset/
+├── train.txt                     # 训练图像相对路径
+├── val.txt                       # 独立验证图像相对路径
 ├── data.yaml                     # YOLO 目标检测配置
 ├── data_obb.yaml                 # YOLO-OBB 旋转框配置
 ├── data_seg.yaml                 # YOLO-Seg 实例分割配置
@@ -76,8 +85,10 @@ python scripts/train_yolo.py --task pose --model yolo11n-pose.pt --epochs 120
 
 ## 三、本地开发、测试与构建
 
+依赖就绪后，在 Windows 中双击 `Start-OrbitalLens.cmd` 启动开发服务并打开浏览器。关闭命令窗口会停止服务。首次安装请运行 `npm install`。使用支持直接运行 TypeScript 的 Node.js 版本运行测试。
+
 ```bash
 npm run dev      # 启动本地工作站 (http://127.0.0.1:5180)
-npm test         # 运行 14 项核心几何投影、左手系6球面角、随机裁剪与流式 ZIP 单元测试
+npm test         # 运行几何投影、姿态、样本划分、噪声与导出等回归测试
 npm run build    # TypeScript 严格类型检查 + Vite 生产打包 (含独立 Web Worker 构建)
 ```

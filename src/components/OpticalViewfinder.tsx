@@ -48,6 +48,9 @@ interface Props {
   backdropSeed: number;
   isActive?: boolean;
   isCapturing: boolean;
+  autoTurntable: boolean;
+  setAutoTurntable: (enabled: boolean) => void;
+  isPreviewingTrajectory: boolean;
   isBatchRunning: boolean;
   isRecordingTrajectory?: boolean;
   recordedWaypointCount?: number;
@@ -84,6 +87,9 @@ export default function OpticalViewfinder({
   backdropSeed,
   isActive = true,
   isCapturing,
+  autoTurntable,
+  setAutoTurntable,
+  isPreviewingTrajectory,
   isBatchRunning,
   isRecordingTrajectory = false,
   recordedWaypointCount = 0,
@@ -113,7 +119,6 @@ export default function OpticalViewfinder({
   const [showCaptureFrame, setShowCaptureFrame] = useState(false);
   const [showReticle, setShowReticle] = useState(false);
   const [showAxes, setShowAxes] = useState(false);
-  const [autoTurntable, setAutoTurntable] = useState(false);
   const [shutterFlash, setShutterFlash] = useState(false);
   const [overlay, setOverlay] = useState<LiveTelemetry>({
     bbox: null,
@@ -929,6 +934,7 @@ export default function OpticalViewfinder({
                 <input
                   type="checkbox"
                   checked={autoTurntable}
+                  disabled={isPreviewingTrajectory}
                   onChange={(e) => setAutoTurntable(e.target.checked)}
                 />
                 <span>自动旋转巡航</span>

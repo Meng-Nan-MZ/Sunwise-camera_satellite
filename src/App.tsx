@@ -29,6 +29,8 @@ import {
   buildDatasetFiles,
   buildIncrementalNoiseFiles,
   planDatasetSplit,
+  verifyIncrementalTarget,
+  withConciseManifest,
   writeDatasetToDirectory,
   type FileData,
 } from './core/exporter.ts';
@@ -283,6 +285,7 @@ export default function App() {
 
   const [isRecordingTrajectory, setIsRecordingTrajectory] = useState(false);
   const [isPreviewingTrajectory, setIsPreviewingTrajectory] = useState(false);
+  const [autoTurntable, setAutoTurntable] = useState(false);
   const [trajectoryProgress, setTrajectoryProgress] = useState(0);
 
   const [manual, setManual] = useState<ManualCameraState>({
@@ -598,6 +601,7 @@ export default function App() {
 
   const handleScrubTrajectory = useCallback(
     (tNorm: number) => {
+      setAutoTurntable(false);
       setIsPreviewingTrajectory(false);
       setTrajectoryProgress(tNorm);
       const pose = interpolateTrajectoryWaypoints(batchConfig.trajectoryWaypoints, tNorm);
@@ -633,7 +637,7 @@ export default function App() {
   }, []);
 
   const handleShutter = useCallback(async () => {
-    if (!activeModel || !engineRef.current || isCapturing || batchProgress) return;
+    if (!activeModel || !engineRef.current || isCapturing || isReNoising || batchProgress) return;
     setIsCapturing(true);
     try {
       const eulerRad = new THREE.Euler(
@@ -682,6 +686,7 @@ export default function App() {
   }, [
     activeModel,
     isCapturing,
+    isReNoising,
     batchProgress,
     manual,
     samples.length,
@@ -697,7 +702,7 @@ export default function App() {
 
   const runBatchWithConfig = useCallback(
     async (effectiveConfig: BatchSynthConfig) => {
-      if (!engineRef.current || batchProgress) return;
+      if (!engineRef.current || batchProgress || isCapturing || isReNoising) return;
       setIsRecordingTrajectory(false);
       setIsPreviewingTrajectory(false);
       const targets =
@@ -717,13 +722,14 @@ export default function App() {
 
       setBatchProgress({
         completed: 0,
+        skipped: 0,
         total: totalExpected,
         currentModelName: targets[0].name,
         samplesPerSec: 0,
       });
 
       try {
-        await engineRef.current.runBatchSynthesis(
+        const { captured, skipped } = await engineRef.current.runBatchSynthesis(
           targets,
           effectiveConfig,
           samples.length,
@@ -736,11 +742,9 @@ export default function App() {
             setBatchProgress(progress);
           },
         );
-        if (!abort.signal.aborted) {
-          showToast(`合成完成 · 新增 ${totalExpected} 张样本`);
-        } else {
-          showToast('已停止合成，已生成样本已保留');
-        }
+        const status = abort.signal.aborted ? '已停止合成' : '合成完成';
+        const warning = skipped ? `，跳过 ${skipped} 张不可见或过小的目标，请检查距离和焦距` : '';
+        showToast(`${status} · 新增 ${captured} 张样本${warning}`);
       } catch (err) {
         showToast(`合成异常: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
@@ -748,7 +752,7 @@ export default function App() {
         setBatchProgress(null);
       }
     },
-    [batchProgress, checkedModels, activeModel, samples.length, showToast],
+    [batchProgress, isCapturing, isReNoising, checkedModels, activeModel, samples.length, showToast],
   );
 
   const handleStartBatch = useCallback(() => {
@@ -783,14 +787,13 @@ export default function App() {
    */
   const handleSwitchDatasetNoise = useCallback(
     async (targetNoise: NoisePreset) => {
-      if (isReNoising || Boolean(batchProgress)) return;
-      setBatchConfig((p) => ({ ...p, noise: targetNoise }));
-      setManual((p) => ({ ...p, noise: targetNoise }));
-      if (samples.length === 0) return;
-
+      if (isReNoising || isCapturing || isExporting || batchProgress) return;
       setIsReNoising(true);
       try {
         const updated = await regenerateSamplesNoise(samples, targetNoise);
+        setBatchConfig((p) => ({ ...p, noise: targetNoise }));
+        setManual((p) => ({ ...p, noise: targetNoise }));
+        if (samples.length === 0) return;
         setSamples(updated);
         const label =
           targetNoise === 'none'
@@ -807,7 +810,7 @@ export default function App() {
         setIsReNoising(false);
       }
     },
-    [isReNoising, batchProgress, samples, showToast],
+    [isReNoising, isCapturing, isExporting, batchProgress, samples, showToast],
   );
 
   const handleImportGlb = useCallback(
@@ -842,12 +845,16 @@ export default function App() {
   );
 
   const handleDeleteSample = useCallback((id: string) => {
+    if (isReNoising) {
+      showToast('正在切换噪声，请完成后再删除。');
+      return;
+    }
     setSamples((prev) => {
       const target = prev.find((s) => s.id === id);
       if (target) revokeSampleUrls(target);
       return prev.filter((s) => s.id !== id);
     });
-  }, []);
+  }, [isReNoising, showToast]);
 
   const closePopoverById = (id: string) => {
     const el = document.getElementById(id) as
@@ -858,12 +865,12 @@ export default function App() {
 
   const openConfirmClearDialog = useCallback(() => {
     closePopoverById('header-export-pop');
-    if (samples.length === 0) return;
+    if (samples.length === 0 || isReNoising) return;
     const dialog = confirmClearDialogRef.current;
     if (dialog && !dialog.open) {
       dialog.showModal();
     }
-  }, [samples.length]);
+  }, [samples.length, isReNoising]);
 
   const handleConfirmClearClose = useCallback(() => {
     const dialog = confirmClearDialogRef.current;
@@ -912,7 +919,11 @@ export default function App() {
       }
     }
 
-    return buildConciseDatasetFiles(ordered, { extraNoisePacks });
+    const files = buildConciseDatasetFiles(ordered, {
+      extraNoisePacks,
+      trainSplitRatio: batchConfig.trainSplitRatio,
+    });
+    return withConciseManifest(ordered, files);
   }, [samples, exportStructureMode, batchConfig.trainSplitRatio, extraNoiseTiers]);
 
   // Prominent Save Path Picker (Phase 2 Priority 5)
@@ -971,7 +982,7 @@ export default function App() {
 
   const handleExportIncrementalNoiseOnly = useCallback(async () => {
     closePopoverById('header-export-pop');
-    if (samples.length === 0 || isExporting) return;
+    if (samples.length === 0 || isExporting || exportStructureMode !== 'concise') return;
     const selectedTiers = (['low', 'medium', 'high'] as const).filter(
       (t) => extraNoiseTiers[t],
     );
@@ -991,6 +1002,7 @@ export default function App() {
     setIsExporting(true);
     try {
       const ordered = [...samples].reverse();
+      const targets = await verifyIncrementalTarget(targetHandle, ordered);
       const allFiles = [];
       for (const tier of tiersToExport) {
         const blobList: FileData[] = [];
@@ -1010,7 +1022,7 @@ export default function App() {
             );
           }
         }
-        allFiles.push(...buildIncrementalNoiseFiles(ordered, tier, blobList));
+        allFiles.push(...buildIncrementalNoiseFiles(ordered, tier, blobList, targets));
       }
       await writeDatasetToDirectory(targetHandle, allFiles);
       showToast(
@@ -1024,6 +1036,7 @@ export default function App() {
   }, [
     samples,
     isExporting,
+    exportStructureMode,
     extraNoiseTiers,
     batchConfig.noise,
     boundDirHandle,
@@ -1205,7 +1218,7 @@ export default function App() {
             <button
               type="button"
               className="btn-primary-sm split-main"
-              disabled={samples.length === 0 || isExporting || Boolean(batchProgress)}
+              disabled={samples.length === 0 || isExporting || isReNoising || Boolean(batchProgress)}
               onClick={boundDirHandle ? handleExportToBoundOrPickFolder : handleExportZip}
             >
               {boundDirHandle ? '写入该目录' : '导出 ZIP'}
@@ -1213,7 +1226,7 @@ export default function App() {
             <button
               type="button"
               className="btn-primary-sm split-caret anchor-header-export"
-              disabled={isExporting || Boolean(batchProgress)}
+              disabled={isExporting || isReNoising || Boolean(batchProgress)}
               popoverTarget="header-export-pop"
               aria-label="导出结构与更多数据集操作"
               onPointerDown={(e) =>
@@ -1251,7 +1264,12 @@ export default function App() {
             </label>
 
             <div className="popover-divider" />
-            <div className="popover-section-title">复用原图 · 附加多档噪声包</div>
+            {samples.length > 0 && !splitPlan.valSamples.length && (
+              <div className="popover-section-title" role="status">
+                验证集为空。请为同一类别补充不同画面后再训练。
+              </div>
+            )}
+            <div className="popover-section-title">附加噪声包（仅简洁结构）</div>
             {(
               [
                 ['low', '轻度噪声 (images_noisy_low)'],
@@ -1262,7 +1280,8 @@ export default function App() {
               <label key={tier} className="popover-check">
                 <input
                   type="checkbox"
-                  checked={extraNoiseTiers[tier]}
+                  disabled={exportStructureMode !== 'concise'}
+                  checked={exportStructureMode === 'concise' && extraNoiseTiers[tier]}
                   onChange={(e) =>
                     setExtraNoiseTiers((p) => ({ ...p, [tier]: e.target.checked }))
                   }
@@ -1285,10 +1304,10 @@ export default function App() {
             <button
               type="button"
               className="popover-menu-item"
-              disabled={samples.length === 0 || isExporting}
+              disabled={samples.length === 0 || isExporting || exportStructureMode !== 'concise'}
               onClick={handleExportIncrementalNoiseOnly}
             >
-              仅增量写入噪声图像目录…
+              仅增量写入噪声图像（简洁结构）…
             </button>
             <button
               type="button"
@@ -1465,6 +1484,7 @@ export default function App() {
                 <span className="vf-spinner" style={{ width: '13px', height: '13px' }} />
                 <span>
                   {batchProgress.currentModelName} ({batchProgress.completed}/{batchProgress.total})
+                  {batchProgress.skipped > 0 && ` · 已跳过 ${batchProgress.skipped} 张`}
                 </span>
                 <span className="mono">{batchProgress.samplesPerSec}/s</span>
               </div>
@@ -1493,7 +1513,10 @@ export default function App() {
               manual={manual}
               backdropSeed={backdropSeed}
               isActive={workspaceTab === 'viewfinder'}
-              isCapturing={isCapturing}
+              isCapturing={isCapturing || isReNoising}
+              autoTurntable={autoTurntable}
+              setAutoTurntable={setAutoTurntable}
+              isPreviewingTrajectory={isPreviewingTrajectory}
               isBatchRunning={Boolean(batchProgress)}
               isRecordingTrajectory={isRecordingTrajectory}
               recordedWaypointCount={batchConfig.trajectoryWaypoints.length}
@@ -1663,7 +1686,7 @@ export default function App() {
                           <button
                             key={np}
                             type="button"
-                            disabled={isReNoising}
+                            disabled={isReNoising || isCapturing || isExporting || Boolean(batchProgress)}
                             className={`seg-btn ${activeSampleNoise === np ? 'active' : ''}`}
                             onClick={() => void handleSwitchDatasetNoise(np)}
                           >
@@ -1674,6 +1697,7 @@ export default function App() {
                       <button
                         type="button"
                         className="btn-danger-ghost"
+                        disabled={isReNoising}
                         onClick={openConfirmClearDialog}
                       >
                         清空
@@ -1795,6 +1819,7 @@ export default function App() {
                           <button
                             type="button"
                             className="card-del-btn"
+                            disabled={isReNoising}
                             aria-label="删除样本"
                             onClick={(e) => {
                               e.stopPropagation();
@@ -1944,7 +1969,7 @@ export default function App() {
                             ...p,
                             samplesPerModel: Math.max(
                               1,
-                              Math.min(1000, Number(e.target.value) || 1),
+                              Math.min(1000, Math.trunc(Number(e.target.value)) || 1),
                             ),
                           }))
                         }
@@ -1984,6 +2009,7 @@ export default function App() {
                           <span>
                             {batchProgress.currentModelName} ({batchProgress.completed}/
                             {batchProgress.total})
+                            {batchProgress.skipped > 0 && ` · 已跳过 ${batchProgress.skipped} 张`}
                           </span>
                           <span className="mono">{batchProgress.samplesPerSec}/s</span>
                         </div>
@@ -2007,6 +2033,7 @@ export default function App() {
                       <button
                         type="button"
                         className="btn-run-batch"
+                        disabled={isCapturing || isReNoising}
                         onClick={handleStartBatch}
                       >
                         开始合成 ({expectedTotalCount} 张)
@@ -2090,6 +2117,7 @@ export default function App() {
                           disabled={batchConfig.trajectoryWaypoints.length < 2}
                           onClick={() => {
                             setIsRecordingTrajectory(false);
+                              setAutoTurntable(false);
                             setIsPreviewingTrajectory((v) => !v);
                           }}
                         >
@@ -2248,7 +2276,7 @@ export default function App() {
                           <button
                             key={np}
                             type="button"
-                            disabled={isReNoising}
+                            disabled={isReNoising || isCapturing || isExporting || Boolean(batchProgress)}
                             className={`seg-btn ${activeSampleNoise === np ? 'active' : ''}`}
                             onClick={() => void handleSwitchDatasetNoise(np)}
                           >
@@ -2439,7 +2467,7 @@ export default function App() {
                               setBatchConfig((p) => ({
                                 ...p,
                                 distanceRangeKm: [
-                                  Number(e.target.value) || 10,
+                                  Math.min(150, Math.max(1, Number(e.target.value) || 10)),
                                   p.distanceRangeKm[1],
                                 ],
                               }))
@@ -2457,7 +2485,7 @@ export default function App() {
                                 ...p,
                                 distanceRangeKm: [
                                   p.distanceRangeKm[0],
-                                  Number(e.target.value) || 30,
+                                  Math.min(150, Math.max(1, Number(e.target.value) || 30)),
                                 ],
                               }))
                             }
@@ -2707,7 +2735,7 @@ export default function App() {
                             max={180}
                             step={1}
                             className="num-input mono"
-                            value={manual.eulerDeg[idx]}
+                            value={Number(manual.eulerDeg[idx].toFixed(6))}
                             onChange={(e) => {
                               const next: [number, number, number] = [...manual.eulerDeg];
                               next[idx] = Number(e.target.value) || 0;

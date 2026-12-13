@@ -339,6 +339,37 @@ export function buildPoseJsonRecord(pose: Pose6DoF, extraMeta?: {
 }
 
 /**
+ * For XYZ angles, (w ± y, x ± z) is a vector at half the angle X ± Z,
+ * scaled by cos(Y/2) ± sin(Y/2). Recover each angle near the authored sweep
+ * and retain the sign of its scale to disambiguate Y on either side of a pole.
+ */
+function trajectoryPhase(s: number, c: number, referenceDeg: number): [number, number] {
+  const magnitude = Math.hypot(s, c);
+  // At gimbal lock one combination of X and Z is free. Use the user's path for it.
+  if (magnitude < 1e-13) return [referenceDeg, 0];
+  const angleDeg = 2 * THREE.MathUtils.radToDeg(Math.atan2(s, c));
+  const turns = Math.round((referenceDeg - angleDeg) / 360);
+  return [angleDeg + 360 * turns, turns % 2 === 0 ? magnitude : -magnitude];
+}
+
+function trajectoryEulerXYZ(
+  q: THREE.Quaternion,
+  reference: TrajectoryWaypoint['eulerDeg'],
+): TrajectoryWaypoint['eulerDeg'] {
+  const [rx, ry, rz] = reference;
+  const [sum, plus] = trajectoryPhase(q.x + q.z, q.w + q.y, rx + rz);
+  const [diff, minus] = trajectoryPhase(q.x - q.z, q.w - q.y, rx - rz);
+  const y = 2 * THREE.MathUtils.radToDeg(Math.atan2(plus - minus, plus + minus));
+  // Suppress numerical jitter on single-axis sweeps without rounding compound poses.
+  const snap = (angle: number, ref: number) => Math.abs(angle - ref) < 1e-11 ? ref : angle;
+  return [
+    snap((sum + diff) / 2, rx),
+    snap(y + 360 * Math.round((ry - y) / 360), ry),
+    snap((sum - diff) / 2, rz),
+  ];
+}
+
+/**
  * Interpolates a multi-keyframe attitude & distance trajectory at normalized progress t in [0, 1].
  * Subdivides large Euler sweeps (>60 deg per segment) into intermediate quaternion SLERP sub-arcs so
  * full 360-deg single-axis sweeps and multi-axis tumbles rotate smoothly in the intended direction
@@ -424,11 +455,16 @@ export function interpolateTrajectoryWaypoints(
   );
 
   const qInterp = q0.slerp(q1, tau).normalize();
-  const eulerInterp: [number, number, number] = [
-    cleanZero(wpA.eulerDeg[0] + dx * u, 2),
-    cleanZero(wpA.eulerDeg[1] + dy * u, 2),
-    cleanZero(wpA.eulerDeg[2] + dz * u, 2),
-  ];
+  // The viewfinder and shutter rebuild a quaternion from these angles. Linear XYZ
+  // interpolation only chooses the turn count; SLERP determines the actual pose.
+  const endpoint = u === 0 ? wpA : u === 1 ? wpB : undefined;
+  const eulerInterp: TrajectoryWaypoint['eulerDeg'] = endpoint
+    ? [...endpoint.eulerDeg]
+    : trajectoryEulerXYZ(qInterp, [
+        wpA.eulerDeg[0] + dx * u,
+        wpA.eulerDeg[1] + dy * u,
+        wpA.eulerDeg[2] + dz * u,
+      ]);
 
   const distanceKm = cleanZero(wpA.distanceKm + (wpB.distanceKm - wpA.distanceKm) * u, 3);
   const shiftX = cleanZero((wpA.shiftX ?? 0) + ((wpB.shiftX ?? 0) - (wpA.shiftX ?? 0)) * u, 4);
