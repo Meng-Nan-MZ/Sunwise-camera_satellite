@@ -5,7 +5,8 @@ export class SeededRandom {
   private state: number;
 
   constructor(seed: number) {
-    this.state = (seed >>> 0) || 0x6d2b79f5;
+    // Mulberry32 increments before mixing, so zero is a valid independent seed.
+    this.state = seed >>> 0;
   }
 
   next(): number {

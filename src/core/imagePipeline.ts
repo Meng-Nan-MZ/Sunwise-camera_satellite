@@ -122,6 +122,17 @@ export interface RenoiseResult {
 export class ImagePipeline {
   private pool = new CanvasPool();
 
+  private drawFrame(bitmap: ImageBitmap, res: number): [AnyCanvas, AnyCtx] {
+    try {
+      const [work, ctx] = this.pool.getWork(res);
+      ctx.clearRect(0, 0, res, res);
+      ctx.drawImage(bitmap, 0, 0, res, res);
+      return [work, ctx];
+    } finally {
+      bitmap.close();
+    }
+  }
+
   private async encodeThumb(source: AnyCanvas): Promise<Blob> {
     const [thumb, tCtx] = this.pool.getThumb();
     tCtx.clearRect(0, 0, THUMB_SIZE, THUMB_SIZE);
@@ -134,19 +145,17 @@ export class ImagePipeline {
    * then decoupled noise → encode `images_noisy/`, plus thumbnail and optional mask.
    */
   async readout(p: ReadoutParams): Promise<ReadoutResult> {
-    const [work, ctx] = this.pool.getWork(p.res);
-    ctx.clearRect(0, 0, p.res, p.res);
-    ctx.drawImage(p.frame, 0, 0, p.res, p.res);
-    p.frame.close();
+    const [work, ctx] = this.drawFrame(p.frame, p.res);
 
     const needsExposure = Math.abs(p.exposureScale - 1) > 0.005;
     let pixels: ImageData | null = null;
-    if (p.colorMode === 'mono' || needsExposure || p.noise !== 'none') {
+    if (p.colorMode === 'mono' || needsExposure || (p.noise !== 'none' && p.mime !== 'image/jpeg')) {
       pixels = ctx.getImageData(0, 0, p.res, p.res);
       if (p.colorMode === 'mono' || needsExposure) {
         applyCleanReadout(pixels, p.colorMode, p.exposureScale);
         ctx.putImageData(pixels, 0, 0);
       }
+      if (p.noise === 'none' || p.mime === 'image/jpeg') pixels = null;
     }
     const cleanBlob = await encodeCanvas(work, p.mime, 0.95);
 
@@ -181,10 +190,7 @@ export class ImagePipeline {
   /** Re-synthesizes a noise tier (and/or thumbnail) from a stored clean image without 3D re-rendering. */
   async renoise(p: RenoiseParams): Promise<RenoiseResult> {
     const bitmap = await createImageBitmap(p.cleanBlob);
-    const [work, ctx] = this.pool.getWork(p.res);
-    ctx.clearRect(0, 0, p.res, p.res);
-    ctx.drawImage(bitmap, 0, 0, p.res, p.res);
-    bitmap.close();
+    const [work, ctx] = this.drawFrame(bitmap, p.res);
 
     let noisyBlob: Blob | undefined;
     if (p.noise !== 'none') {

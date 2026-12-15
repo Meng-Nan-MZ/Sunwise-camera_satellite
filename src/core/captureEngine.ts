@@ -40,6 +40,8 @@ import {
   interpolateTrajectoryWaypoints,
 } from './poseTruth.ts';
 import { runReadout, runRenoise } from './workerClient.ts';
+import type { ReadoutResult, RenoiseResult } from './imagePipeline.ts';
+import { CAPTURE_LIMITS, validateBatchConfig, validateCaptureOptions, validateNegativeOptions } from './validation.ts';
 import { sha256Hex, tierNoiseSeed } from './noiseManifest.ts';
 export { tierNoiseSeed };
 
@@ -69,8 +71,71 @@ export interface LoadedSatelliteAsset {
   effectiveRadiusM: number;
 }
 
-const assetCache = new Map<string, Promise<LoadedSatelliteAsset>>();
+// A clone shares GPU buffers, materials and textures with its template. Both renderers
+// hold a reference until their clone is detached. Evict only idle entries, oldest first.
+const MAX_CACHED_MODELS = 3;
+interface AssetEntry {
+  promise: Promise<LoadedSatelliteAsset>;
+  asset?: LoadedSatelliteAsset;
+  users: number;
+  evictOnRelease?: boolean;
+}
+const assetCache = new Map<string, AssetEntry>();
 const gltfLoader = new GLTFLoader();
+
+function disposeTemplate(root: THREE.Object3D) {
+  const geometries = new Set<THREE.BufferGeometry>();
+  const materials = new Set<THREE.Material>();
+  const textures = new Set<THREE.Texture>();
+  root.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.Points)) return;
+    geometries.add(obj.geometry);
+    for (const material of [obj.material].flat()) {
+      if (material) materials.add(material);
+    }
+  });
+  for (const geometry of geometries) geometry.dispose();
+  for (const material of materials) {
+    for (const value of Object.values(material)) {
+      if (value instanceof THREE.Texture) textures.add(value);
+    }
+    material.dispose();
+  }
+  for (const texture of textures) {
+    texture.dispose();
+    if (typeof ImageBitmap !== 'undefined' && texture.image instanceof ImageBitmap) {
+      texture.image.close();
+    }
+  }
+}
+
+function trimAssetCache(limit = MAX_CACHED_MODELS) {
+  for (const [key, entry] of assetCache) {
+    if (assetCache.size <= limit) break;
+    if (entry.users || !entry.asset) {
+      // Disposal may race a pending GLTF load or the viewfinder's unmount.
+      if (limit === 0) entry.evictOnRelease = true;
+      continue;
+    }
+    assetCache.delete(key);
+    disposeTemplate(entry.asset.templateScene);
+  }
+}
+
+/** Match each successful loadCachedSatelliteModel call with a release after detaching the clone. */
+export function releaseCachedSatelliteModel(asset: LoadedSatelliteAsset): void {
+  for (const [key, entry] of assetCache) {
+    if (entry.asset === asset && entry.users > 0) {
+      entry.users--;
+      if (entry.evictOnRelease && !entry.users) {
+        assetCache.delete(key);
+        disposeTemplate(asset.templateScene);
+      }
+      trimAssetCache();
+      return;
+    }
+  }
+}
 
 /**
  * Loads, normalizes (if custom GLB), configures materials/shadows, and extracts flat geometry once per model.
@@ -81,7 +146,13 @@ export function loadCachedSatelliteModel(
 ): Promise<LoadedSatelliteAsset> {
   const cacheKey = `${model.id}::${model.preview_url}`;
   const existing = assetCache.get(cacheKey);
-  if (existing) return existing;
+  if (existing) {
+    existing.users++;
+    existing.evictOnRelease = false;
+    assetCache.delete(cacheKey);
+    assetCache.set(cacheKey, existing);
+    return existing.promise;
+  }
 
   const promise = new Promise<LoadedSatelliteAsset>((resolve, reject) => {
     gltfLoader.load(
@@ -136,6 +207,7 @@ export function loadCachedSatelliteModel(
             effectiveRadiusM,
           });
         } catch (err) {
+          disposeTemplate(gltf.scene);
           reject(err);
         }
       },
@@ -144,11 +216,13 @@ export function loadCachedSatelliteModel(
     );
   });
 
-  promise.catch(() => {
-    assetCache.delete(cacheKey);
-  });
-
-  assetCache.set(cacheKey, promise);
+  const entry: AssetEntry = { promise, users: 1 };
+  assetCache.set(cacheKey, entry);
+  promise.then(
+    asset => { entry.asset = asset; },
+    () => { assetCache.delete(cacheKey); },
+  );
+  trimAssetCache();
   return promise;
 }
 
@@ -340,6 +414,45 @@ export interface BatchProgressInfo {
 /** A geometry/visibility rejection can be skipped. Rendering and I/O failures must propagate. */
 export class InvisibleTargetError extends Error {}
 
+/** Encoded file budget only. GPU textures and staging canvases are separate allocations. */
+export class CaptureBudgetError extends Error {
+  constructor() {
+    super('可用图像缓存额度不足，已保留原有样本。请先导出并清理图库，或降低分辨率。');
+  }
+}
+
+export function sampleBlobBytes(s: CapturedSample): number {
+  return s.cleanBlob.size + (s.noisyBlob?.size ?? 0) + (s.maskBlob?.size ?? 0) + (s.thumbBytes ?? 0);
+}
+
+export function revokeSampleUrls(sample: CapturedSample): void {
+  const urls = [sample.cleanUrl, sample.imageUrl, sample.noisyUrl, sample.maskUrl, sample.thumbUrl];
+  for (const url of new Set(urls)) if (url) URL.revokeObjectURL(url);
+}
+
+/** Commit all new object URLs together, or release the partial allocation. */
+function allocateUrls<T>(build: (url: (blob: Blob) => string) => T): T {
+  const allocated: string[] = [];
+  try {
+    return build((blob) => {
+      const url = URL.createObjectURL(blob);
+      allocated.push(url);
+      return url;
+    });
+  } catch (error) {
+    for (const url of allocated) URL.revokeObjectURL(url);
+    throw error;
+  }
+}
+
+function keepWithinBudget(sample: CapturedSample, bytes: number) {
+  if (bytes !== Infinity && !(sampleBlobBytes(sample) <= bytes)) {
+    revokeSampleUrls(sample);
+    throw new CaptureBudgetError();
+  }
+  return sample;
+}
+
 export function visibleTargetAnnotations(
   projected: Pick<ReturnType<typeof projectTargetAnnotations>, 'bbox' | 'obb'>,
   rgba: Uint8ClampedArray,
@@ -371,8 +484,36 @@ export class OrbitalCaptureEngine {
   private compositeCanvas: HTMLCanvasElement | null = null;
   private maskCanvas: HTMLCanvasElement | null = null;
   private activeModelKey = '';
+  private activeAsset: LoadedSatelliteAsset | null = null;
+  private disposed = false;
+
+  private checkActive(): void {
+    if (this.disposed) throw new DOMException('采集工作区已关闭。', 'AbortError');
+  }
+
+  private async frameImages(out: ReadoutResult) {
+    const cleanSha256 = await sha256Hex(out.cleanBlob);
+    this.checkActive();
+    return allocateUrls((url) => {
+      const cleanUrl = url(out.cleanBlob);
+      const noisyUrl = out.noisyBlob ? url(out.noisyBlob) : undefined;
+      return {
+        cleanSha256,
+        cleanBlob: out.cleanBlob,
+        cleanUrl,
+        noisyBlob: out.noisyBlob,
+        noisyUrl,
+        maskBlob: out.maskBlob,
+        maskUrl: out.maskBlob ? url(out.maskBlob) : undefined,
+        imageUrl: noisyUrl ?? cleanUrl,
+        thumbUrl: url(out.thumbBlob),
+        thumbBytes: out.thumbBlob.size,
+      };
+    });
+  }
 
   private ensureInitialized(): void {
+    this.checkActive();
     if (this.renderer) return;
 
     const renderer = new THREE.WebGLRenderer({
@@ -438,9 +579,10 @@ export class OrbitalCaptureEngine {
     return canvas.getContext('2d')!;
   }
 
-  async captureFrame(opts: CaptureFrameOptions): Promise<CapturedSample> {
+  async captureFrame(opts: CaptureFrameOptions, maxAdditionalBytes = Infinity): Promise<CapturedSample> {
+    if (!(maxAdditionalBytes > 0)) throw new CaptureBudgetError();
     const staged = await this.renderFrame(opts);
-    return staged.done;
+    return keepWithinBudget(await staged.done, maxAdditionalBytes);
   }
 
   /**
@@ -451,6 +593,7 @@ export class OrbitalCaptureEngine {
   private async renderFrame(
     opts: CaptureFrameOptions,
   ): Promise<{ done: Promise<CapturedSample> }> {
+    validateCaptureOptions(opts);
     this.ensureInitialized();
     const renderer = this.renderer!;
     const scene = this.scene!;
@@ -461,14 +604,25 @@ export class OrbitalCaptureEngine {
     const compositeCanvas = this.compositeCanvas!;
     const maskCanvas = this.maskCanvas!;
 
-    const maxAniso = renderer.capabilities.getMaxAnisotropy();
-    const asset = await loadCachedSatelliteModel(opts.model, maxAniso);
-
     const modelKey = `${opts.model.id}::${opts.model.preview_url}`;
-    if (this.activeModelKey !== modelKey) {
-      targetGroup.clear();
-      targetGroup.add(asset.templateScene.clone(true));
+    if (!this.activeAsset || this.activeModelKey !== modelKey) {
+      const next = await loadCachedSatelliteModel(opts.model, renderer.capabilities.getMaxAnisotropy());
+      try {
+        this.checkActive();
+        const clone = next.templateScene.clone(true);
+        targetGroup.clear();
+        targetGroup.add(clone);
+      } catch (error) {
+        releaseCachedSatelliteModel(next);
+        throw error;
+      }
+      if (this.activeAsset) releaseCachedSatelliteModel(this.activeAsset);
+      this.activeAsset = next;
       this.activeModelKey = modelKey;
+    }
+    const asset = this.activeAsset;
+    if (opts.distanceKm * 1000 < asset.effectiveRadiusM * 2.6) {
+      throw new Error('拍摄距离过近，请增大距离或检查导入模型的尺寸单位。');
     }
 
     const res = opts.resolution;
@@ -532,6 +686,7 @@ export class OrbitalCaptureEngine {
 
     // Composite orbital backdrop + optical PSF / directional motion smear + stray light (GPU 2D canvas)
     await ensureSpaceBackdropLoaded(opts.backdrop);
+    this.checkActive();
     const ctx = this.getCompositeContext(res);
     drawSpaceBackdrop(ctx, res, res, opts.backdrop, opts.seed);
 
@@ -572,21 +727,6 @@ export class OrbitalCaptureEngine {
       );
     }
 
-    const mime = opts.imageFormat === 'jpeg' ? 'image/jpeg' : 'image/png';
-    // Snapshot the composite; clean readout (`images/`), decoupled noise (`images_noisy/`),
-    // thumbnail and mask encoding all run in the image worker.
-    const frame = await createImageBitmap(compositeCanvas);
-    const readout = runReadout({
-      frame,
-      res,
-      colorMode: opts.colorMode,
-      exposureScale: opts.exposureScale,
-      noise: opts.noise,
-      seed: tierNoiseSeed(opts.seed, opts.noise),
-      mime,
-      maskRgba,
-    });
-
     const euler = new THREE.Euler().setFromQuaternion(quat, 'XYZ');
     const eulerDeg: [number, number, number] = [
       Number(THREE.MathUtils.radToDeg(euler.x).toFixed(2)),
@@ -614,10 +754,17 @@ export class OrbitalCaptureEngine {
     };
     const keypoints = projected.keypoints;
 
+    const readout = runReadout({
+      frame: await createImageBitmap(compositeCanvas),
+      res,
+      colorMode: opts.colorMode,
+      exposureScale: opts.exposureScale,
+      noise: opts.noise,
+      seed: tierNoiseSeed(opts.seed, opts.noise),
+      mime: opts.imageFormat === 'jpeg' ? 'image/jpeg' : 'image/png',
+      maskRgba,
+    });
     const done = readout.then(async (out): Promise<CapturedSample> => {
-      const cleanSha256 = await sha256Hex(out.cleanBlob);
-      const cleanUrl = URL.createObjectURL(out.cleanBlob);
-      const noisyUrl = out.noisyBlob ? URL.createObjectURL(out.noisyBlob) : undefined;
       return {
         id: `sample_${Date.now()}_${opts.index}_${Math.random().toString(36).slice(2, 7)}`,
         index: opts.index,
@@ -627,18 +774,10 @@ export class OrbitalCaptureEngine {
         colorMode: opts.colorMode,
         backdropUsed: opts.backdrop,
         imageFormat: opts.imageFormat,
-        imageUrl: noisyUrl ?? cleanUrl,
-        thumbUrl: URL.createObjectURL(out.thumbBlob),
-        cleanBlob: out.cleanBlob,
-        cleanSha256,
-        cleanUrl,
-        noisyBlob: out.noisyBlob,
-        noisyUrl,
+        ...(await this.frameImages(out)),
         noisePreset: opts.noise,
         noiseSeed: opts.seed,
         exposureScale: opts.exposureScale,
-        maskBlob: out.maskBlob,
-        maskUrl: out.maskBlob ? URL.createObjectURL(out.maskBlob) : undefined,
         bbox,
         obb,
         segmentationNorm: polygonNorm,
@@ -656,18 +795,21 @@ export class OrbitalCaptureEngine {
    * Renders a pure-background negative sample (no target spacecraft) with Earth cloud decks,
    * atmospheric limb, starfields, optical stray-light glare, and sensor noise for false-positive suppression.
    */
-  async captureNegativeFrame(opts: NegativeFrameOptions): Promise<CapturedSample> {
+  async captureNegativeFrame(opts: NegativeFrameOptions, maxAdditionalBytes = Infinity): Promise<CapturedSample> {
+    if (!(maxAdditionalBytes > 0)) throw new CaptureBudgetError();
     const staged = await this.renderNegativeFrame(opts);
-    return staged.done;
+    return keepWithinBudget(await staged.done, maxAdditionalBytes);
   }
 
   private async renderNegativeFrame(
     opts: NegativeFrameOptions,
   ): Promise<{ done: Promise<CapturedSample> }> {
+    validateNegativeOptions(opts);
     this.ensureInitialized();
     const res = opts.resolution;
 
     await ensureSpaceBackdropLoaded(opts.backdrop);
+    this.checkActive();
     const ctx = this.getCompositeContext(res);
     drawSpaceBackdrop(ctx, res, res, opts.backdrop, opts.seed);
 
@@ -726,9 +868,6 @@ export class OrbitalCaptureEngine {
     };
 
     const done = readout.then(async (out): Promise<CapturedSample> => {
-      const cleanSha256 = await sha256Hex(out.cleanBlob);
-      const cleanUrl = URL.createObjectURL(out.cleanBlob);
-      const noisyUrl = out.noisyBlob ? URL.createObjectURL(out.noisyBlob) : undefined;
       return {
         id: `neg_${Date.now()}_${opts.index}_${Math.random().toString(36).slice(2, 7)}`,
         index: opts.index,
@@ -739,18 +878,10 @@ export class OrbitalCaptureEngine {
         colorMode: opts.colorMode,
         backdropUsed: opts.backdrop,
         imageFormat: opts.imageFormat,
-        imageUrl: noisyUrl ?? cleanUrl,
-        thumbUrl: URL.createObjectURL(out.thumbBlob),
-        cleanBlob: out.cleanBlob,
-        cleanSha256,
-        cleanUrl,
-        noisyBlob: out.noisyBlob,
-        noisyUrl,
+        ...(await this.frameImages(out)),
         noisePreset: opts.noise,
         noiseSeed: opts.seed,
         exposureScale: opts.exposureScale,
-        maskBlob: out.maskBlob,
-        maskUrl: out.maskBlob ? URL.createObjectURL(out.maskBlob) : undefined,
         bbox: zeroBox,
         obb: zeroObb,
         segmentationNorm: [],
@@ -793,22 +924,20 @@ export class OrbitalCaptureEngine {
     signal: AbortSignal,
     onSamplesBatch: (batch: CapturedSample[]) => void,
     onProgress: (info: BatchProgressInfo) => void,
+    maxAdditionalBytes = Infinity,
   ): Promise<{ captured: number; skipped: number }> {
-    if (models.length === 0) return { captured: 0, skipped: 0 };
-    if (!Number.isInteger(config.samplesPerModel) || config.samplesPerModel < 1 || config.samplesPerModel > 1000) {
-      throw new Error('每款采集张数应为 1 到 1000 的整数。');
-    }
+    this.checkActive();
+    validateBatchConfig(config, startIndex);
+    if (signal.aborted || models.length === 0) return { captured: 0, skipped: 0 };
+    if (!(maxAdditionalBytes > 0)) throw new CaptureBudgetError();
 
     const rng = new SeededRandom(config.seed);
     const positiveTotal = models.length * config.samplesPerModel;
-    const negativeRatio = Math.max(0, Math.min(0.3, config.negativeRatio ?? 0));
+    const negativeRatio = config.negativeRatio;
     let total = positiveTotal + Math.round(positiveTotal * negativeRatio);
-    const minDist = Math.min(config.distanceRangeKm[0], config.distanceRangeKm[1]);
-    const maxDist = Math.max(config.distanceRangeKm[0], config.distanceRangeKm[1]);
-    const minEl = Math.min(config.sunElevationRange[0], config.sunElevationRange[1]);
-    const maxEl = Math.max(config.sunElevationRange[0], config.sunElevationRange[1]);
-    const minInt = Math.min(config.sunIntensityRange[0], config.sunIntensityRange[1]);
-    const maxInt = Math.max(config.sunIntensityRange[0], config.sunIntensityRange[1]);
+    const [minDist, maxDist] = config.distanceRangeKm;
+    const [minEl, maxEl] = config.sunElevationRange;
+    const [minInt, maxInt] = config.sunIntensityRange;
 
     const mixedChoices: ConcreteBackdrop[] = [
       'starfield',
@@ -829,13 +958,27 @@ export class OrbitalCaptureEngine {
     let lastFlushAt = startedAt;
     let lastYieldAt = startedAt;
     let pendingBatch: CapturedSample[] = [];
-    const inFlight: { done: Promise<CapturedSample>; label: string }[] = [];
+    let bytesRemaining = maxAdditionalBytes;
+    let keepPending = true;
+    type Readout = { sample: CapturedSample } | { error: unknown };
+    type Job = { result: Promise<Readout>; label: string };
+    const inFlight: Job[] = [];
 
     const flushPending = () => {
       if (pendingBatch.length > 0) {
         const toSend = pendingBatch;
         pendingBatch = [];
-        onSamplesBatch(toSend);
+        if (this.disposed) {
+          toSend.forEach(revokeSampleUrls);
+          return;
+        }
+        try {
+          onSamplesBatch(toSend);
+        } catch (error) {
+          keepPending = false;
+          toSend.forEach(revokeSampleUrls);
+          throw error;
+        }
       }
     };
 
@@ -861,14 +1004,39 @@ export class OrbitalCaptureEngine {
       }
     };
 
-    const settle = async (job: { done: Promise<CapturedSample>; label: string }) => {
-      pendingBatch.push(await job.done);
+    const collect = async (job: Job) => {
+      const result = await job.result;
+      if ('error' in result) {
+        keepPending = false;
+        throw result.error;
+      }
+      const { sample } = result;
+      if (!keepPending || this.disposed) {
+        revokeSampleUrls(sample);
+        return;
+      }
+      if (bytesRemaining !== Infinity) {
+        bytesRemaining -= sampleBlobBytes(sample);
+        if (bytesRemaining < 0) {
+          keepPending = false;
+          revokeSampleUrls(sample);
+          throw new CaptureBudgetError();
+        }
+      }
+      pendingBatch.push(sample);
+    };
+
+    const settle = async (job: Job) => {
+      await collect(job);
+      this.checkActive();
       await report(job.label);
     };
 
     const enqueue = async (job: { done: Promise<CapturedSample>; label: string }) => {
       issued++;
-      inFlight.push(job);
+      // Observe a rejection immediately, even while the preceding readout is still running.
+      const result = job.done.then(sample => ({ sample }), error => ({ error }));
+      inFlight.push({ result, label: job.label });
       if (inFlight.length >= MAX_FRAMES_IN_FLIGHT) {
         await settle(inFlight.shift()!);
       }
@@ -904,8 +1072,8 @@ export class OrbitalCaptureEngine {
                 haltonOffsetU,
                 haltonOffsetV,
               );
-              shiftX = Math.max(-0.95, Math.min(0.95, interp.shiftX + jitterX));
-              shiftY = Math.max(-0.95, Math.min(0.95, interp.shiftY + jitterY));
+              shiftX = THREE.MathUtils.clamp(interp.shiftX + jitterX, ...CAPTURE_LIMITS.shift);
+              shiftY = THREE.MathUtils.clamp(interp.shiftY + jitterY, ...CAPTURE_LIMITS.shift);
             } else {
               shiftX = interp.shiftX;
               shiftY = interp.shiftY;
@@ -951,7 +1119,7 @@ export class OrbitalCaptureEngine {
               : 0;
           const motionBlurPx =
             config.maxMotionBlurPx > 0.1 && rng.next() < 0.35
-              ? rng.range(0.3, config.maxMotionBlurPx)
+              ? rng.range(Math.min(0.3, config.maxMotionBlurPx), config.maxMotionBlurPx)
               : 0;
           const motionBlurAngleDeg = rng.range(0, 180);
 
@@ -1046,8 +1214,11 @@ export class OrbitalCaptureEngine {
         await settle(inFlight.shift()!);
       }
     } catch (err) {
-      for (const job of inFlight) job.done.catch(() => undefined);
-      inFlight.length = 0;
+      // A later render can fail while an earlier encoding is still finishing.
+      // Keep the valid prefix, discard anything after a failed readout or exhausted budget.
+      for (const job of inFlight) {
+        await collect(job).catch(() => undefined); // preserve the original failure
+      }
       throw err;
     } finally {
       flushPending();
@@ -1056,7 +1227,11 @@ export class OrbitalCaptureEngine {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.targetGroup?.clear();
+    if (this.activeAsset) releaseCachedSatelliteModel(this.activeAsset);
+    this.activeAsset = null;
+    trimAssetCache(0);
     this.envTarget?.dispose();
     this.sunLight?.shadow.dispose();
     this.renderer?.dispose();
@@ -1064,6 +1239,11 @@ export class OrbitalCaptureEngine {
     this.scene = null;
     this.targetGroup = null;
     this.camera = null;
+    this.sunLight = null;
+    this.earthFillLight = null;
+    this.envTarget = null;
+    this.compositeCanvas = null;
+    this.maskCanvas = null;
     this.activeModelKey = '';
   }
 }
@@ -1119,12 +1299,21 @@ export async function regenerateSamplesNoise(
   samples: CapturedSample[],
   targetNoise: NoisePreset,
   onProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal,
+  maxAdditionalBytes = Infinity,
 ): Promise<CapturedSample[]> {
+  const checkCancelled = () => {
+    if (signal?.aborted) throw new DOMException('已取消切换噪声，原图和噪声图未变更。', 'AbortError');
+  };
+  checkCancelled();
   if (samples.length === 0) return [];
   // Keep all previous URLs alive until every replacement image is available.
-  const replacements: Awaited<ReturnType<typeof runRenoise>>[] = [];
+  const replacements: RenoiseResult[] = [];
+  let bytesRemaining = maxAdditionalBytes;
+  if (!(bytesRemaining > 0)) throw new CaptureBudgetError();
 
   for (let i = 0; i < samples.length; i++) {
+    checkCancelled();
     const s = samples[i];
     const result = await runRenoise({
       cleanBlob: s.cleanBlob,
@@ -1135,23 +1324,31 @@ export async function regenerateSamplesNoise(
       mime: s.imageFormat === 'jpeg' ? 'image/jpeg' : 'image/png',
       wantThumb: true,
     });
+    checkCancelled();
+    if (targetNoise !== 'none' && !result.noisyBlob) throw new Error('噪声图合成失败');
+    bytesRemaining -= (result.noisyBlob?.size ?? 0) + (result.thumbBlob?.size ?? 0);
+    if (bytesRemaining < 0) throw new CaptureBudgetError();
     replacements.push(result);
     onProgress?.(i + 1, samples.length);
   }
 
-  return samples.map((s, i) => {
+  checkCancelled();
+  const updated = allocateUrls(url => samples.map((s, i) => {
     const { noisyBlob, thumbBlob } = replacements[i];
-    if (s.noisyUrl && s.noisyUrl !== s.cleanUrl) URL.revokeObjectURL(s.noisyUrl);
-    if (s.thumbUrl && s.thumbUrl !== s.cleanUrl) URL.revokeObjectURL(s.thumbUrl);
-
-    const noisyUrl = noisyBlob ? URL.createObjectURL(noisyBlob) : undefined;
+    const noisyUrl = noisyBlob ? url(noisyBlob) : undefined;
     return {
       ...s,
       noisePreset: targetNoise,
       noisyBlob,
       noisyUrl,
       imageUrl: noisyUrl ?? s.cleanUrl,
-      thumbUrl: thumbBlob ? URL.createObjectURL(thumbBlob) : s.cleanUrl,
+      thumbUrl: thumbBlob ? url(thumbBlob) : s.cleanUrl,
+      thumbBytes: thumbBlob?.size ?? 0,
     };
-  });
+  }));
+  for (const s of samples) {
+    if (s.noisyUrl && s.noisyUrl !== s.cleanUrl) URL.revokeObjectURL(s.noisyUrl);
+    if (s.thumbUrl && s.thumbUrl !== s.cleanUrl) URL.revokeObjectURL(s.thumbUrl);
+  }
+  return updated;
 }

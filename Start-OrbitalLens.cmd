@@ -6,5 +6,6 @@ if not exist "node_modules\vite\bin\vite.js" (
   pause
   exit /b 1
 )
-call npm.cmd run dev -- --open
+rem Keep the default loopback address. Let Vite choose the next free port on a second launch.
+node "node_modules\vite\bin\vite.js" --host 127.0.0.1 --port 5180 --no-strictPort --open
 if errorlevel 1 pause

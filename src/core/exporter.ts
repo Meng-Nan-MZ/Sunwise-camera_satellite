@@ -1,5 +1,4 @@
 import type { CapturedSample, NoisePreset } from '../types.ts';
-import { existingNoiseFiles } from './noiseManifest.ts';
 export { withConciseManifest, verifyIncrementalTarget } from './noiseManifest.ts';
 import {
   LEFT_HANDED_CAMERA_COORD_INFO,
@@ -184,7 +183,7 @@ function buildCocoAnnotations(
   return {
     info: {
       description: 'OrbitalLens Studio Multi-Task Synthetic Spacecraft Dataset',
-      version: '2.0.0',
+      version: '1.0.2',
       year: new Date().getFullYear(),
     },
     images,
@@ -194,67 +193,110 @@ function buildCocoAnnotations(
 }
 
 function buildTrainPythonScript(): string {
-  return [
-    '#!/usr/bin/env python3',
-    '"""',
-    'OrbitalLens Studio — Turnkey Ultralytics YOLO11 Training Launcher',
-    'Supports all 4 tasks out-of-the-box without manual folder renaming:',
-    '  python scripts/train_yolo.py --task detect  --model yolo11n.pt      --epochs 100',
-    '  python scripts/train_yolo.py --task obb     --model yolo11n-obb.pt  --epochs 100',
-    '  python scripts/train_yolo.py --task segment --model yolo11n-seg.pt  --epochs 100',
-    '  python scripts/train_yolo.py --task pose    --model yolo11n-pose.pt --epochs 120',
-    '"""',
-    'import argparse',
-    'import shutil',
-    'from pathlib import Path',
-    '',
-    'TASK_MAP = {',
-    '    "detect": ("data.yaml", "labels_det", "yolo11n.pt"),',
-    '    "obb": ("data_obb.yaml", "labels_obb", "yolo11n-obb.pt"),',
-    '    "segment": ("data_seg.yaml", "labels_seg", "yolo11n-seg.pt"),',
-    '    "pose": ("data_pose.yaml", "labels_pose", "yolo11n-pose.pt"),',
-    '}',
-    '',
-    'def main() -> None:',
-    '    parser = argparse.ArgumentParser(description="Train YOLO11 on OrbitalLens dataset")',
-    '    parser.add_argument("--task", choices=list(TASK_MAP.keys()), default="detect")',
-    '    parser.add_argument("--model", type=str, default=None)',
-    '    parser.add_argument("--epochs", type=int, default=100)',
-    '    parser.add_argument("--imgsz", type=int, default=640)',
-    '    parser.add_argument("--batch", type=int, default=16)',
-    '    args = parser.parse_args()',
-    '',
-    '    root = Path(__file__).resolve().parent.parent',
-    '    if not (root / "val.txt").read_text(encoding="utf-8").strip():',
-    '        parser.error("Validation set is empty. Capture distinct samples and export again.")',
-    '    yaml_name, src_labels_name, default_weights = TASK_MAP[args.task]',
-    '    weights = args.model or default_weights',
-    '',
-    '    labels_active = root / "labels"',
-    '    labels_det_backup = root / "labels_det"',
-    '    if labels_active.exists() and not labels_det_backup.exists():',
-    '        shutil.copytree(labels_active, labels_det_backup)',
-    '',
-    '    src_labels = root / src_labels_name',
-    '    if src_labels.exists():',
-    '        if labels_active.exists():',
-    '            shutil.rmtree(labels_active)',
-    '        shutil.copytree(src_labels, labels_active)',
-    '        print(f"[OrbitalLens] Activated label set: {src_labels_name} -> labels/")',
-    '',
-    '    from ultralytics import YOLO',
-    '    model = YOLO(weights)',
-    '    model.train(',
-    '        data=str(root / yaml_name),',
-    '        epochs=args.epochs,',
-    '        imgsz=args.imgsz,',
-    '        batch=args.batch,',
-    '    )',
-    '',
-    'if __name__ == "__main__":',
-    '    main()',
-    '',
-  ].join('\n');
+  return String.raw`#!/usr/bin/env python3
+"""
+OrbitalLens Studio — Turnkey Ultralytics YOLO11 Training Launcher
+Supports all 4 tasks out-of-the-box without manual folder renaming:
+  python scripts/train_yolo.py --task detect  --model yolo11n.pt      --epochs 100
+  python scripts/train_yolo.py --task obb     --model yolo11n-obb.pt  --epochs 100
+  python scripts/train_yolo.py --task segment --model yolo11n-seg.pt  --epochs 100
+  python scripts/train_yolo.py --task pose    --model yolo11n-pose.pt --epochs 120
+"""
+import argparse
+import json
+import shutil
+from tempfile import TemporaryDirectory
+from pathlib import Path
+
+TASK_MAP = {
+    "detect": ("data.yaml", "labels", "yolo11n.pt"),
+    "obb": ("data_obb.yaml", "labels_obb", "yolo11n-obb.pt"),
+    "segment": ("data_seg.yaml", "labels_seg", "yolo11n-seg.pt"),
+    "pose": ("data_pose.yaml", "labels_pose", "yolo11n-pose.pt"),
+}
+
+
+def task_directory(root):
+    # Prefer the dataset volume. Read-only exports use system temp.
+    try:
+        return TemporaryDirectory(prefix=".orbitallens-", dir=root)
+    except OSError:
+        return TemporaryDirectory(prefix="orbitallens-")
+
+
+def prepare_view(root, view, yaml_name, label_dir):
+    config = (root / yaml_name).read_text(encoding="utf-8-sig").splitlines()
+    if not (root / label_dir).is_dir():
+        raise ValueError(f"Missing label directory: {label_dir}")
+    # Bind the generated split lists to this private view, even when launched from another cwd.
+    for field, expected in (("path", "."), ("train", "train.txt"), ("val", "val.txt")):
+        values = [line for line in config if line.startswith(field + ":")]
+        if values != [f"{field}: {expected}"]:
+            raise ValueError(f"Invalid {field} in {yaml_name}. Check the exported dataset configuration.")
+    config[config.index("path: .")] = "path: " + json.dumps(view.as_posix(), ensure_ascii=False)
+
+    splits = {}
+    for split, title in (("train", "Training"), ("val", "Validation")):
+        text = (root / f"{split}.txt").read_text(encoding="utf-8-sig")
+        rows = [line.strip() for line in text.splitlines() if line.strip()]
+        if not rows:
+            raise ValueError(f"{title} set is empty. Capture distinct samples and export again.")
+        for row in rows:
+            path = Path(row)
+            if len(path.parts) != 3 or path.parts[:2] != ("images", split) or path.suffix not in (".png", ".jpg"):
+                raise ValueError(f"Invalid image path in {split}.txt: {row}")
+            if not (root / path).is_file():
+                raise ValueError(f"Missing image: {path}")
+            label = Path(label_dir, split, path.stem + ".txt")
+            # Empty label files are valid background samples.
+            if not (root / label).is_file():
+                raise ValueError(f"Missing label: {label}")
+        splits[split] = rows
+
+    for split, rows in splits.items():
+        images = view / "images" / split
+        labels = view / "labels" / split
+        images.mkdir(parents=True)
+        labels.mkdir(parents=True)
+        with (view / f"{split}.txt").open("w", encoding="utf-8") as output:
+            for row in rows:
+                image = root / row
+                # Some trainers repair JPEGs in place. A hard link would modify the original.
+                shutil.copyfile(image, images / image.name)
+                name = image.stem + ".txt"
+                shutil.copyfile(root / label_dir / split / name, labels / name)
+                output.write(f"./images/{split}/{image.name}\n")
+
+    data = view / yaml_name
+    data.write_text("\n".join(config) + "\n", encoding="utf-8")
+    return data
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Train YOLO11 on OrbitalLens dataset")
+    parser.add_argument("--task", choices=list(TASK_MAP.keys()), default="detect")
+    parser.add_argument("--model", type=str, default=None)
+    parser.add_argument("--epochs", type=int, default=100)
+    parser.add_argument("--imgsz", type=int, default=640)
+    parser.add_argument("--batch", type=int, default=16)
+    args = parser.parse_args()
+
+    root = Path(__file__).resolve().parent.parent
+    yaml_name, label_dir, weights = TASK_MAP[args.task]
+    with task_directory(root) as folder:
+        try:
+            data = prepare_view(root, Path(folder).resolve(), yaml_name, label_dir)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+
+        from ultralytics import YOLO
+        model = YOLO(args.model or weights)
+        model.train(data=str(data), epochs=args.epochs, imgsz=args.imgsz, batch=args.batch)
+
+
+if __name__ == "__main__":
+    main()
+`;
 }
 
 function buildVisualizePythonScript(): string {
@@ -561,7 +603,7 @@ export function buildDatasetFiles(
   });
 
   const summary = {
-    generator: 'OrbitalLens Studio v1.0.1',
+    generator: 'OrbitalLens Studio v1.0.2',
     exported_at: new Date().toISOString(),
     total_samples: samples.length,
     train_samples: plan.trainSamples.length,
@@ -570,22 +612,21 @@ export function buildDatasetFiles(
     tasks_supported: ['detect', 'obb', 'segment', 'pose', 'coco', 'speed_plus_6dof'],
     includes_masks: samples.some((s) => Boolean(s.maskBlob)),
   };
-  files.push({
-    path: 'dataset_summary.json',
-    bytes: utf8(JSON.stringify(summary, null, 2) + '\n'),
-  });
 
   files.push({ path: 'scripts/train_yolo.py', bytes: utf8(buildTrainPythonScript()) });
   files.push({ path: 'scripts/visualize_gt.py', bytes: utf8(buildVisualizePythonScript()) });
 
   const quickstartMd = [
-    '# OrbitalLens Studio v1.0.1 — 五合一空间目标视觉训练集指南',
+    '# OrbitalLens Studio v1.0.2 — 五合一空间目标视觉训练集指南',
     '',
     `- **样本总数**: ${samples.length} 张 (Train: ${plan.trainSamples.length} / Val: ${plan.valSamples.length})`,
     `- **目标类别数**: ${plan.classes.length} 类 (${plan.classes.map((c) => c.name).join('、')})`,
     '',
     '## 一键启动训练 (支持水平检测 / 旋转框 OBB / 实例分割 Seg / 9点三维姿态 Pose)',
-    '数据集内置了自动切换对应标签目录的训练启动脚本 `scripts/train_yolo.py`：',
+    '请在数据集根目录运行 `scripts/train_yolo.py`。脚本按任务读取 `labels`、`labels_obb`、`labels_seg` 或 `labels_pose`。每次训练都将本次标签复制到独立临时目录，使用独立缓存，退出时清理临时目录。原标签及已有缓存保持不变。',
+    '',
+    '训练前会检查 `train.txt` 和 `val.txt` 中的每张图像及对应标签。负样本允许空标签文件。验证集为空时请补充不同画面并重新导出。请为全部训练和验证图像、所选标签的独立副本以及训练缓存预留磁盘空间。',
+    '',
     '```bash',
     'pip install ultralytics opencv-python',
     '',
@@ -612,6 +653,11 @@ export function buildDatasetFiles(
     '',
   ].join('\n');
   files.push({ path: 'README_TRAIN.md', bytes: utf8(quickstartMd) });
+  // Commit the summary only after all files it describes have been written.
+  files.push({
+    path: 'dataset_summary.json',
+    bytes: utf8(JSON.stringify(summary, null, 2) + '\n'),
+  });
 
   return files;
 }
@@ -773,62 +819,4 @@ export function buildIncrementalNoiseFiles(
   });
 }
 
-interface DirectoryPickerHandle {
-  getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<DirectoryPickerHandle>;
-  getFileHandle(name: string, options?: { create?: boolean }): Promise<{
-    getFile(): Promise<Blob>;
-    createWritable(): Promise<{
-      write(data: FileData): Promise<void>;
-      close(): Promise<void>;
-    }>;
-  }>;
-}
-
-/**
- * Streams the virtual file tree directly into a user-selected local folder via File System Access API.
- */
-export async function writeDatasetToDirectory(
-  rootHandle: DirectoryPickerHandle,
-  files: VirtualFileEntry[],
-  onProgress?: (written: number, total: number) => void,
-): Promise<void> {
-  const incremental = files.every(({ path }) => path.startsWith('images_noisy_'));
-  const unchanged = incremental ? await existingNoiseFiles(rootHandle, files) : undefined;
-  const dirCache = new Map<string, DirectoryPickerHandle>();
-  dirCache.set('', rootHandle);
-
-  async function ensureDir(dirPath: string): Promise<DirectoryPickerHandle> {
-    const cached = dirCache.get(dirPath);
-    if (cached) return cached;
-    const parts = dirPath.split('/').filter(Boolean);
-    let current = rootHandle;
-    let prefix = '';
-    for (const part of parts) {
-      prefix = prefix ? `${prefix}/${part}` : part;
-      let next = dirCache.get(prefix);
-      if (!next) {
-        next = await current.getDirectoryHandle(part, { create: true });
-        dirCache.set(prefix, next);
-      }
-      current = next;
-    }
-    return current;
-  }
-
-  for (let i = 0; i < files.length; i++) {
-    const entry = files[i];
-    if (unchanged?.has(entry.path)) {
-      onProgress?.(i + 1, files.length);
-      continue;
-    }
-    const segments = entry.path.split('/').filter(Boolean);
-    const fileName = segments.pop()!;
-    const folderPath = segments.join('/');
-    const folder = await ensureDir(folderPath);
-    const fileHandle = await folder.getFileHandle(fileName, { create: true });
-    const writable = await fileHandle.createWritable();
-    await writable.write(entry.bytes);
-    await writable.close();
-    onProgress?.(i + 1, files.length);
-  }
-}
+export { writeDatasetToDirectory, type DirectoryPickerHandle } from './directoryWriter.ts';

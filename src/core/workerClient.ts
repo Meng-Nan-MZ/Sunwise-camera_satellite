@@ -12,7 +12,7 @@ import {
   type RenoiseParams,
   type RenoiseResult,
 } from './imagePipeline.ts';
-import { buildZipBlobAsync, type VirtualFileEntry } from './zip.ts';
+import { buildZipBlobAsync, preflightZip, zipAbortError, type VirtualFileEntry } from './zip.ts';
 
 interface Pending {
   resolve: (value: unknown) => void;
@@ -31,6 +31,7 @@ interface WorkerReply {
 class WorkerRpc {
   private worker: Worker | null = null;
   private ready: Promise<boolean> | null = null;
+  private cancelPing?: () => void;
   private seq = 0;
   private pending = new Map<number, Pending>();
   private readonly factory: () => Worker;
@@ -54,43 +55,48 @@ class WorkerRpc {
         resolve(false);
         return;
       }
-      const timer = setTimeout(() => {
-        worker.terminate();
-        resolve(false);
-      }, 4000);
-      worker.addEventListener('error', () => {
+      const finishPing = (available: boolean) => {
+        if (!this.cancelPing) return;
+        this.cancelPing = undefined;
         clearTimeout(timer);
-        this.failAll(new Error('后台线程异常终止'));
-        worker.terminate();
-        this.worker = null;
-        // Later calls transparently use the main-thread fallback.
-        this.ready = Promise.resolve(false);
-        resolve(false);
+        if (available) this.worker = worker;
+        else worker.terminate();
+        resolve(available);
+      };
+      this.cancelPing = () => finishPing(false);
+      const timer = setTimeout(this.cancelPing, 4000);
+      worker.addEventListener('error', () => {
+        this.dispose(new Error('后台线程异常终止'));
+      });
+      worker.addEventListener('messageerror', () => {
+        this.dispose(new Error('无法读取后台线程返回的数据。'));
       });
       worker.addEventListener('message', (e: MessageEvent<WorkerReply>) => {
         const msg = e.data;
         if (msg.id === 0) {
-          clearTimeout(timer);
-          if (msg.ok === true) {
-            this.worker = worker;
-            resolve(true);
-          } else {
-            worker.terminate();
-            resolve(false);
-          }
+          finishPing(msg.ok === true);
           return;
         }
         const p = this.pending.get(msg.id);
         if (!p) return;
         if (msg.progress) {
-          p.onProgress?.(msg.progress.done, msg.progress.total);
+          try {
+            p.onProgress?.(msg.progress.done, msg.progress.total);
+          } catch (error) {
+            this.pending.delete(msg.id);
+            p.reject(error instanceof Error ? error : new Error(String(error)));
+          }
           return;
         }
         this.pending.delete(msg.id);
         if (msg.ok) p.resolve(msg.result);
         else p.reject(new Error(msg.error ?? '后台线程处理失败'));
       });
-      worker.postMessage({ id: 0, op: 'ping' });
+      try {
+        worker.postMessage({ id: 0, op: 'ping' });
+      } catch {
+        finishPing(false);
+      }
     });
     return this.ready;
   }
@@ -105,12 +111,21 @@ class WorkerRpc {
     const id = ++this.seq;
     return new Promise<T>((resolve, reject) => {
       this.pending.set(id, { resolve: resolve as (v: unknown) => void, reject, onProgress });
-      worker.postMessage({ ...message, id }, transfer);
+      try {
+        worker.postMessage({ ...message, id }, transfer);
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err);
+      }
     });
   }
 
-  private failAll(err: Error) {
-    for (const p of this.pending.values()) p.reject(err);
+  dispose(err?: Error) {
+    this.cancelPing?.();
+    this.worker?.terminate();
+    this.worker = null;
+    this.ready = Promise.resolve(false);
+    for (const p of this.pending.values()) p.reject(err ?? new Error('后台线程已关闭。'));
     this.pending.clear();
   }
 }
@@ -120,13 +135,6 @@ const imageRpc = new WorkerRpc(
     new Worker(new URL('../workers/imagePipeline.worker.ts', import.meta.url), {
       type: 'module',
       name: 'orbitallens-image-pipeline',
-    }),
-);
-const zipRpc = new WorkerRpc(
-  () =>
-    new Worker(new URL('../workers/zip.worker.ts', import.meta.url), {
-      type: 'module',
-      name: 'orbitallens-zip',
     }),
 );
 
@@ -146,7 +154,13 @@ export async function runReadout(params: ReadoutParams): Promise<ReadoutResult> 
   if (await imageRpc.isAvailable()) {
     const transfer: Transferable[] = [params.frame];
     if (params.maskRgba instanceof ArrayBuffer) transfer.push(params.maskRgba);
-    return imageRpc.call<ReadoutResult>({ op: 'readout', params }, transfer);
+    try {
+      return await imageRpc.call<ReadoutResult>({ op: 'readout', params }, transfer);
+    } catch (error) {
+      // A failed structured clone leaves ownership on this thread.
+      params.frame.close();
+      throw error;
+    }
   }
   return runOnMainThread((p) => p.readout(params));
 }
@@ -167,21 +181,42 @@ async function yieldToMain(): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
 }
 
-/** Builds the export ZIP in a worker; falls back to a main-thread build that yields every 50 ms. */
+/** Each export owns its ZIP worker. Abort can stop an active CRC without affecting other tasks. */
 export async function buildZipInBackground(
   entries: VirtualFileEntry[],
   onProgress?: (done: number, total: number) => void,
+  signal?: AbortSignal,
 ): Promise<Blob> {
-  if (await zipRpc.isAvailable()) {
-    return zipRpc.call<Blob>({ op: 'zip', entries }, [], onProgress);
+  if (signal?.aborted) throw zipAbortError();
+  if (typeof Worker !== 'undefined') {
+    // Reject oversized archives before cloning thousands of entries to the worker.
+    preflightZip(entries);
+    const rpc = new WorkerRpc(
+      () =>
+        new Worker(new URL('../workers/zip.worker.ts', import.meta.url), {
+          type: 'module',
+          name: 'orbitallens-zip',
+        }),
+    );
+    const cancel = () => rpc.dispose(zipAbortError());
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const ready = await rpc.isAvailable();
+      if (signal?.aborted) throw zipAbortError();
+      if (ready) return await rpc.call<Blob>({ op: 'zip', entries }, [], onProgress);
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      rpc.dispose();
+    }
   }
-  let deadline = performance.now() + 50;
+  let deadline = performance.now() + 16;
   return buildZipBlobAsync(entries, {
     onProgress,
+    signal,
     yieldIfNeeded: async () => {
       if (performance.now() >= deadline) {
         await yieldToMain();
-        deadline = performance.now() + 50;
+        deadline = performance.now() + 16;
       }
     },
   });

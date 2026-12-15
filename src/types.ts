@@ -192,6 +192,8 @@ export interface CapturedSample {
   /** Active display image URL (equals cleanUrl when noisePreset === 'none', else noisyUrl) */
   imageUrl: string;
   thumbUrl: string;
+  /** Encoded thumbnail size, excluding URLs that alias the clean image. */
+  thumbBytes?: number;
   /**
    * Lossless noiseless encoded render, held as a single Blob (no duplicate Uint8Array copy).
    * Object URLs are created directly from these Blobs; export reads them lazily.

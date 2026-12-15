@@ -22,7 +22,7 @@ scope.addEventListener('message', async (e) => {
     const blob = await buildZipBlobAsync(entries, {
       onProgress: (done, total) => {
         const now = performance.now();
-        if (now - lastReport >= 100 || done === total) {
+        if (done === 1 || now - lastReport >= 100 || done === total) {
           lastReport = now;
           scope.postMessage({ id, progress: { done, total } });
         }

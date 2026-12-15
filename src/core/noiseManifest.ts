@@ -64,7 +64,10 @@ function checkIds(samples: CapturedSample[]) {
 export async function withConciseManifest(
   samples: CapturedSample[],
   files: VirtualFileEntry[],
+  signal?: AbortSignal,
+  onProgress?: (done: number, total: number) => void,
 ): Promise<VirtualFileEntry[]> {
+  signal?.throwIfAborted();
   checkIds(samples);
   const data = new Map(files.map((file) => [file.path, file.bytes]));
   if (data.has(MANIFEST) || data.size !== files.length) throw new Error('简洁导出包含重复文件。');
@@ -75,6 +78,7 @@ export async function withConciseManifest(
   };
   const rows: ManifestRow[] = [];
   for (const [i, sample] of samples.entries()) {
+    signal?.throwIfAborted();
     const stem = String(i).padStart(6, '0');
     const filename = `${stem}.${sample.imageFormat === 'jpeg' ? 'jpg' : 'png'}`;
     if (data.get(`images/${filename}`) !== sample.cleanBlob)
@@ -92,7 +96,9 @@ export async function withConciseManifest(
       pose_sha256: await digest(`poses/${stem}.json`),
       label_sha256: await digest(`labels/${stem}.txt`),
     });
+    onProgress?.(i + 1, samples.length);
   }
+  signal?.throwIfAborted();
   const manifest = {
     schema: SCHEMA,
     layout: 'concise',
@@ -100,6 +106,7 @@ export async function withConciseManifest(
     classes_sha256: await digest('classes.txt'),
     samples: rows,
   };
+  signal?.throwIfAborted();
   return [...files, { path: MANIFEST, bytes: utf8(JSON.stringify(manifest, null, 2) + '\n') }];
 }
 
@@ -124,7 +131,10 @@ const invalidManifest = () =>
 export async function verifyIncrementalTarget(
   root: ReadableDirectory,
   samples: CapturedSample[],
+  signal?: AbortSignal,
+  onProgress?: (done: number, total: number) => void,
 ): Promise<ReadonlyMap<string, string>> {
+  signal?.throwIfAborted();
   checkIds(samples);
   const file = await ifPresent(() => readFile(root, MANIFEST));
   if (!file) throw invalidManifest();
@@ -156,6 +166,7 @@ export async function verifyIncrementalTarget(
     byId.set(row.id, row);
   }
   async function verifyFile(dir: ReadableDirectory, name: string, expected: string) {
+    signal?.throwIfAborted();
     const stored = await ifPresent(() => readFile(dir, name));
     if (!stored || (await sha256Hex(stored)) !== expected)
       throw new Error(`原数据集中的 ${name} 已缺失或变更，无法安全增量写入。请核对目录。`);
@@ -168,6 +179,7 @@ export async function verifyIncrementalTarget(
   if (!images || !poses || !labels) throw invalidManifest();
   const targets = new Map<string, string>();
   for (const sample of samples) {
+    signal?.throwIfAborted();
     const row = byId.get(sample.id);
     const seeds = tierSeeds(sample.noiseSeed);
     if (
@@ -189,27 +201,8 @@ export async function verifyIncrementalTarget(
     await verifyFile(poses, `${stem}.json`, row.pose_sha256);
     await verifyFile(labels, `${stem}.txt`, row.label_sha256);
     targets.set(row.id, row.filename);
+    onProgress?.(targets.size, samples.length);
   }
+  signal?.throwIfAborted();
   return targets;
-}
-
-/** Check every destination before the first write, so a late conflict leaves earlier files alone. */
-export async function existingNoiseFiles(root: ReadableDirectory, files: VirtualFileEntry[]) {
-  const dirs = new Map<string, ReadableDirectory | undefined>();
-  const unchanged = new Set<string>();
-  for (const { path, bytes } of files) {
-    if (!/^images_noisy_(low|medium|high)\/\d{6,}\.(png|jpg)$/.test(path))
-      throw new Error('增量噪声路径无效。');
-    const [directory, name] = path.split('/');
-    if (!dirs.has(directory))
-      dirs.set(directory, await ifPresent(() => root.getDirectoryHandle(directory)));
-    const folder = dirs.get(directory);
-    if (!folder) continue;
-    const existing = await ifPresent(() => readFile(folder, name));
-    if (!existing) continue;
-    if ((await sha256Hex(existing)) !== (await sha256Hex(bytes)))
-      throw new Error(`检测到不同内容的文件 ${path}。为避免覆盖，已停止增量写入。`);
-    unchanged.add(path);
-  }
-  return unchanged;
 }

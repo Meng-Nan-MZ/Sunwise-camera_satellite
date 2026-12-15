@@ -1007,6 +1007,52 @@ main:focus {
   white-space: nowrap;
 }
 
+.task-status, .task-error {
+  font-size: 0.78rem;
+  line-height: 1.5;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+
+.task-status progress {
+  flex: 1;
+  min-width: 32px;
+  height: 7px;
+  accent-color: var(--accent);
+}
+
+.task-status button, .task-error button {
+  flex-shrink: 0;
+}
+
+.task-error, .input-warning {
+  color: var(--danger);
+}
+
+.input-warning, .export-estimate {
+  font-size: 0.75rem;
+  line-height: 1.55;
+}
+
+.export-estimate {
+  padding: 3px 10px 6px;
+  color: var(--text-secondary);
+}
+
+.pop-header-export {
+  max-height: calc(100dvh - 76px);
+  overflow-y: auto;
+}
+
+.field-row .seed-input {
+  width: 114px;
+}
+
+.cache-meter .auto-select {
+  width: auto;
+  flex: none;
+}
+
 .global-batch-track {
   flex: 1;
   height: 5px;

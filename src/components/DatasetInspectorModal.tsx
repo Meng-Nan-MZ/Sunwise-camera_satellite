@@ -7,6 +7,7 @@ interface Props {
   sample: CapturedSample | null;
   classId: number;
   onClose: () => void;
+  deleteDisabled: boolean;
   onDelete: (id: string) => void;
   onNavigate: (delta: -1 | 1) => void;
 }
@@ -39,6 +40,7 @@ export default function DatasetInspectorModal({
   sample,
   classId,
   onClose,
+  deleteDisabled,
   onDelete,
   onNavigate,
 }: Props) {
@@ -242,6 +244,7 @@ export default function DatasetInspectorModal({
               <button
                 type="button"
                 className="btn-danger-ghost"
+                disabled={deleteDisabled}
                 onClick={() => {
                   onDelete(sample.id);
                   requestClose();

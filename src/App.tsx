@@ -20,21 +20,18 @@ import type {
 import {
   OrbitalCaptureEngine,
   regenerateSamplesNoise,
-  synthesizeNoisyBlobFromClean,
-  tierNoiseSeed,
+  sampleBlobBytes,
+  revokeSampleUrls,
   type BatchProgressInfo,
 } from './core/captureEngine.ts';
-import {
-  buildConciseDatasetFiles,
-  buildDatasetFiles,
-  buildIncrementalNoiseFiles,
-  planDatasetSplit,
-  verifyIncrementalTarget,
-  withConciseManifest,
-  writeDatasetToDirectory,
-  type FileData,
-} from './core/exporter.ts';
+import { planDatasetSplit, writeDatasetToDirectory } from './core/exporter.ts';
 import { buildZipInBackground } from './core/workerClient.ts';
+import {
+  CAPTURE_LIMITS, validateManualCamera, validateBatchConfig, validateOptics, validateTrajectory,
+} from './core/validation.ts';
+import { StudioTasks, type TaskProgress, isCancelled, describeError } from './core/studioTasks.ts';
+import { prepareExport, previewExport, type ExportTarget, MIB, formatSize } from './core/prepareExport.ts';
+import { ZIP_MAX_ENTRIES } from './core/zip.ts';
 import {
   computeSixSphericalAngles,
   interpolateTrajectoryWaypoints,
@@ -239,15 +236,16 @@ const INITIAL_SAT_QUAT = { W: 1, X: 0, Y: 0, Z: 0 };
 const INITIAL_CAM_QUAT = { W: 0.5, X: 0.5, Y: -0.5, Z: 0.5 };
 const INITIAL_SIX_ANGLES = computeSixSphericalAngles(INITIAL_SAT_QUAT, INITIAL_CAM_QUAT);
 
-function revokeSampleUrls(sample: CapturedSample) {
-  const urls = new Set<string>();
-  if (sample.imageUrl) urls.add(sample.imageUrl);
-  if (sample.cleanUrl) urls.add(sample.cleanUrl);
-  if (sample.noisyUrl) urls.add(sample.noisyUrl);
-  if (sample.thumbUrl) urls.add(sample.thumbUrl);
-  if (sample.maskUrl) urls.add(sample.maskUrl);
-  for (const u of urls) {
-    URL.revokeObjectURL(u);
+function inputNumber(value: number) {
+  return Number.isFinite(value) ? value : '';
+}
+
+function validationIssue(validate: () => void) {
+  try {
+    validate();
+    return '';
+  } catch (error) {
+    return describeError(error);
   }
 }
 
@@ -281,7 +279,6 @@ export default function App() {
     medium: false,
     high: false,
   });
-  const [isReNoising, setIsReNoising] = useState(false);
 
   const [isRecordingTrajectory, setIsRecordingTrajectory] = useState(false);
   const [isPreviewingTrajectory, setIsPreviewingTrajectory] = useState(false);
@@ -366,13 +363,26 @@ export default function App() {
     dimensionsM: [0, 0, 0],
   });
 
-  const [isCapturing, setIsCapturing] = useState(false);
+  const [task, setTask] = useState<TaskProgress | null>(null);
+  const tasks = useMemo(() => new StudioTasks(setTask), []);
+  const busy = task !== null;
+  const [taskError, setTaskError] = useState('');
+  const [budgetMiB, setBudgetMiB] = useState(1024);
+  const usedBytes = useMemo(() => samples.reduce((sum, s) => sum + sampleBlobBytes(s), 0), [samples]);
+  const availableBytes = Math.max(0, budgetMiB * MIB - usedBytes);
+  const latestSamples = useRef(samples);
+  latestSamples.current = samples;
+  const modelUrls = useRef(new Set<string>());
+  const batchIssue = useMemo(() => validationIssue(() => validateBatchConfig(batchConfig)), [batchConfig]);
+  const opticsIssue = useMemo(() => validationIssue(() => validateOptics(batchConfig)), [batchConfig]);
+  const trajectoryIssue = useMemo(
+    () => validationIssue(() => validateTrajectory(batchConfig.trajectoryWaypoints)),
+    [batchConfig.trajectoryWaypoints],
+  );
   const [batchProgress, setBatchProgress] = useState<BatchProgressInfo | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [isExporting, setIsExporting] = useState(false);
 
   const engineRef = useRef<OrbitalCaptureEngine | null>(null);
-  const batchAbortRef = useRef<AbortController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const mainStageRef = useRef<HTMLElement>(null);
   const toastRef = useRef<HTMLDivElement>(null);
@@ -452,10 +462,14 @@ export default function App() {
   useEffect(() => {
     engineRef.current = new OrbitalCaptureEngine();
     return () => {
-      batchAbortRef.current?.abort();
+      tasks.cancel();
       engineRef.current?.dispose();
+      engineRef.current = null;
+      for (const s of latestSamples.current) revokeSampleUrls(s);
+      for (const url of modelUrls.current) URL.revokeObjectURL(url);
+      modelUrls.current.clear();
     };
-  }, []);
+  }, [tasks]);
 
   useEffect(() => {
     fetch('./catalog.json')
@@ -476,6 +490,10 @@ export default function App() {
   // Live 3D Trajectory Preview playback loop
   useEffect(() => {
     if (!isPreviewingTrajectory) return;
+    if (trajectoryIssue) {
+      setIsPreviewingTrajectory(false);
+      return;
+    }
     let raf = 0;
     let last = performance.now();
     let curT = trajectoryProgress >= 0.99 ? 0 : trajectoryProgress;
@@ -512,7 +530,7 @@ export default function App() {
 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [isPreviewingTrajectory, batchConfig.trajectoryWaypoints]);
+  }, [isPreviewingTrajectory, batchConfig.trajectoryWaypoints, trajectoryIssue]);
 
   const activeModel = useMemo(
     () => catalog.find((m) => m.id === activeModelId) ?? null,
@@ -601,6 +619,7 @@ export default function App() {
 
   const handleScrubTrajectory = useCallback(
     (tNorm: number) => {
+      if (trajectoryIssue) return;
       setAutoTurntable(false);
       setIsPreviewingTrajectory(false);
       setTrajectoryProgress(tNorm);
@@ -613,7 +632,7 @@ export default function App() {
         shiftY: pose.shiftY,
       }));
     },
-    [batchConfig.trajectoryWaypoints],
+    [batchConfig.trajectoryWaypoints, trajectoryIssue],
   );
 
   const handleRandomizeFrame = useCallback(() => {
@@ -637,9 +656,12 @@ export default function App() {
   }, []);
 
   const handleShutter = useCallback(async () => {
-    if (!activeModel || !engineRef.current || isCapturing || isReNoising || batchProgress) return;
-    setIsCapturing(true);
+    if (!activeModel || !engineRef.current) return;
+    const job = tasks.begin('shutter', '抓拍中');
+    if (!job) return;
+    setTaskError('');
     try {
+      validateManualCamera(manual);
       const eulerRad = new THREE.Euler(
         THREE.MathUtils.degToRad(manual.eulerDeg[0]),
         THREE.MathUtils.degToRad(manual.eulerDeg[1]),
@@ -675,19 +697,22 @@ export default function App() {
         payloadMountEulerDeg: manual.payloadMountEulerDeg,
         seed: backdropSeed,
         source: 'shutter',
-      });
+      }, availableBytes);
+      if (job.signal.aborted) {
+        revokeSampleUrls(sample);
+        return;
+      }
       setSamples((prev) => [sample, ...prev]);
       showToast(`已抓拍 #${sample.index} · ${activeModel.name}`);
     } catch (err) {
-      showToast(`抓拍失败: ${err instanceof Error ? err.message : String(err)}`);
+      setTaskError('抓拍失败。' + describeError(err));
     } finally {
-      setIsCapturing(false);
+      job.finish();
     }
   }, [
     activeModel,
-    isCapturing,
-    isReNoising,
-    batchProgress,
+    tasks,
+    availableBytes,
     manual,
     samples.length,
     batchConfig.imageFormat,
@@ -702,7 +727,7 @@ export default function App() {
 
   const runBatchWithConfig = useCallback(
     async (effectiveConfig: BatchSynthConfig) => {
-      if (!engineRef.current || batchProgress || isCapturing || isReNoising) return;
+      if (!engineRef.current || tasks.busy) return;
       setIsRecordingTrajectory(false);
       setIsPreviewingTrajectory(false);
       const targets =
@@ -712,47 +737,46 @@ export default function App() {
         return;
       }
 
-      const abort = new AbortController();
-      batchAbortRef.current = abort;
-      const posExpected = targets.length * effectiveConfig.samplesPerModel;
-      const negExpected = Math.round(
-        posExpected * Math.max(0, Math.min(0.3, effectiveConfig.negativeRatio ?? 0)),
-      );
-      const totalExpected = posExpected + negExpected;
-
-      setBatchProgress({
-        completed: 0,
-        skipped: 0,
-        total: totalExpected,
-        currentModelName: targets[0].name,
-        samplesPerSec: 0,
-      });
-
+      const job = tasks.begin('batch', '批量合成');
+      if (!job) return;
+      setTaskError('');
       try {
+        validateBatchConfig(effectiveConfig, samples.length);
+        const positive = targets.length * effectiveConfig.samplesPerModel;
+        setBatchProgress({
+          completed: 0,
+          skipped: 0,
+          total: positive + Math.round(positive * effectiveConfig.negativeRatio),
+          currentModelName: targets[0].name,
+          samplesPerSec: 0,
+        });
         const { captured, skipped } = await engineRef.current.runBatchSynthesis(
           targets,
           effectiveConfig,
           samples.length,
-          abort.signal,
+          job.signal,
           (newBatch) => {
+            if (!engineRef.current) {
+              newBatch.forEach(revokeSampleUrls);
+              return;
+            }
             const reversed = [...newBatch].reverse();
             setSamples((prev) => [...reversed, ...prev]);
           },
-          (progress) => {
-            setBatchProgress(progress);
-          },
+          setBatchProgress,
+          availableBytes,
         );
-        const status = abort.signal.aborted ? '已停止合成' : '合成完成';
+        const status = job.signal.aborted ? '已停止合成' : '合成完成';
         const warning = skipped ? `，跳过 ${skipped} 张不可见或过小的目标，请检查距离和焦距` : '';
         showToast(`${status} · 新增 ${captured} 张样本${warning}`);
       } catch (err) {
-        showToast(`合成异常: ${err instanceof Error ? err.message : String(err)}`);
+        setTaskError('合成未完成。' + describeError(err));
       } finally {
-        batchAbortRef.current = null;
         setBatchProgress(null);
+        job.finish();
       }
     },
-    [batchProgress, isCapturing, isReNoising, checkedModels, activeModel, samples.length, showToast],
+    [tasks, availableBytes, checkedModels, activeModel, samples.length, showToast],
   );
 
   const handleStartBatch = useCallback(() => {
@@ -760,6 +784,11 @@ export default function App() {
   }, [runBatchWithConfig, batchConfig]);
 
   const handleAutoSupplement = useCallback(() => {
+    if (tasks.busy) return;
+    if (!Number.isSafeInteger(batchConfig.seed) || batchConfig.seed < 0 || batchConfig.seed > CAPTURE_LIMITS.seed[1]) {
+      setTaskError('请先修正随机种子。');
+      return;
+    }
     const balancedConfig: BatchSynthConfig = {
       ...batchConfig,
       strategy: 'fibonacci_sphere',
@@ -771,15 +800,13 @@ export default function App() {
       randomizeSun: true,
       backdrop: 'mixed',
       strayLightProb: 0.18,
-      seed: batchConfig.seed + samples.length + 7,
+      seed: (batchConfig.seed + samples.length + 7) >>> 0,
     };
     setBatchConfig(balancedConfig);
     void runBatchWithConfig(balancedConfig);
-  }, [batchConfig, samples.length, runBatchWithConfig]);
+  }, [tasks, batchConfig, samples.length, runBatchWithConfig]);
 
-  const handleStopBatch = useCallback(() => {
-    batchAbortRef.current?.abort();
-  }, []);
+  const handleStopBatch = useCallback(() => tasks.cancel(), [tasks]);
 
   /**
    * Decoupled Clean/Noisy Switcher (Phase 2 Priority 4):
@@ -787,10 +814,18 @@ export default function App() {
    */
   const handleSwitchDatasetNoise = useCallback(
     async (targetNoise: NoisePreset) => {
-      if (isReNoising || isCapturing || isExporting || batchProgress) return;
-      setIsReNoising(true);
+      const job = tasks.begin('noise', '切换噪声');
+      if (!job) return;
+      setTaskError('');
       try {
-        const updated = await regenerateSamplesNoise(samples, targetNoise);
+        const updated = await regenerateSamplesNoise(
+          samples, targetNoise, (done, total) => job.report('切换噪声', done, total),
+          job.signal, availableBytes,
+        );
+        if (!engineRef.current) {
+          updated.forEach(revokeSampleUrls);
+          return;
+        }
         setBatchConfig((p) => ({ ...p, noise: targetNoise }));
         setManual((p) => ({ ...p, noise: targetNoise }));
         if (samples.length === 0) return;
@@ -805,12 +840,13 @@ export default function App() {
                 : '强噪';
         showToast(`已复用干净原图完成 ${updated.length} 张样本切换：${label}`);
       } catch (err) {
-        showToast(`噪声切换失败: ${err instanceof Error ? err.message : String(err)}`);
+        if (isCancelled(err)) showToast('已取消切换，保留原噪声图像');
+        else setTaskError('噪声切换失败。' + describeError(err));
       } finally {
-        setIsReNoising(false);
+        job.finish();
       }
     },
-    [isReNoising, isCapturing, isExporting, batchProgress, samples, showToast],
+    [tasks, availableBytes, samples, showToast],
   );
 
   const handleImportGlb = useCallback(
@@ -827,6 +863,7 @@ export default function App() {
         '_' +
         Math.floor(Math.random() * 1000);
       const url = URL.createObjectURL(file);
+      modelUrls.current.add(url);
       const customModel: SatelliteModel = {
         id: cleanId,
         name: baseName,
@@ -845,16 +882,13 @@ export default function App() {
   );
 
   const handleDeleteSample = useCallback((id: string) => {
-    if (isReNoising) {
-      showToast('正在切换噪声，请完成后再删除。');
-      return;
-    }
-    setSamples((prev) => {
-      const target = prev.find((s) => s.id === id);
-      if (target) revokeSampleUrls(target);
-      return prev.filter((s) => s.id !== id);
-    });
-  }, [isReNoising, showToast]);
+    if (tasks.busy) return;
+    const sample = samples.find((s) => s.id === id);
+    if (!sample) return;
+    revokeSampleUrls(sample);
+    setSamples((prev) => prev.filter((s) => s.id !== id));
+    setTaskError('');
+  }, [tasks, samples]);
 
   const closePopoverById = (id: string) => {
     const el = document.getElementById(id) as
@@ -865,74 +899,40 @@ export default function App() {
 
   const openConfirmClearDialog = useCallback(() => {
     closePopoverById('header-export-pop');
-    if (samples.length === 0 || isReNoising) return;
+    if (samples.length === 0 || tasks.busy) return;
     const dialog = confirmClearDialogRef.current;
     if (dialog && !dialog.open) {
       dialog.showModal();
     }
-  }, [samples.length, isReNoising]);
+  }, [samples.length, tasks]);
 
   const handleConfirmClearClose = useCallback(() => {
     const dialog = confirmClearDialogRef.current;
     if (!dialog) return;
     const outcome = dialog.returnValue;
     dialog.returnValue = '';
-    if (outcome === 'confirm') {
+    if (outcome === 'confirm' && !tasks.busy) {
+      setTaskError('');
       for (const s of samples) revokeSampleUrls(s);
       setSamples([]);
       setInspectingId(null);
       showToast('已清空当前数据集');
     }
-  }, [samples, showToast]);
+  }, [samples, tasks, showToast]);
 
-  const buildExportFileTree = useCallback(async () => {
-    const ordered = [...samples].reverse();
-    if (exportStructureMode === 'multitask') {
-      return buildDatasetFiles(ordered, batchConfig.trainSplitRatio);
-    }
+  const selectedTiers = useMemo(() => (['low', 'medium', 'high'] as const).filter(
+    (tier) => exportStructureMode === 'concise' && extraNoiseTiers[tier],
+  ), [exportStructureMode, extraNoiseTiers]);
+  const estimate = useMemo(() => previewExport(
+    samples, exportStructureMode, selectedTiers, splitPlan.valSamples.length > 0,
+  ), [samples, exportStructureMode, selectedTiers, splitPlan.valSamples.length]);
 
-    const selectedTiers = (['low', 'medium', 'high'] as const).filter(
-      (t) => extraNoiseTiers[t],
-    );
-    const extraNoisePacks: Partial<Record<Exclude<NoisePreset, 'none'>, FileData[]>> = {};
-
-    if (selectedTiers.length > 0) {
-      for (const tier of selectedTiers) {
-        const list: FileData[] = [];
-        for (const s of ordered) {
-          if (s.noisePreset === tier && s.noisyBlob) {
-            list.push(s.noisyBlob);
-          } else {
-            list.push(
-              await synthesizeNoisyBlobFromClean(
-                s.cleanBlob,
-                s.resolution,
-                s.colorMode,
-                tier,
-                s.imageFormat,
-                tierNoiseSeed(s.noiseSeed, tier),
-              ),
-            );
-          }
-        }
-        extraNoisePacks[tier] = list;
-      }
-    }
-
-    const files = buildConciseDatasetFiles(ordered, {
-      extraNoisePacks,
-      trainSplitRatio: batchConfig.trainSplitRatio,
-    });
-    return withConciseManifest(ordered, files);
-  }, [samples, exportStructureMode, batchConfig.trainSplitRatio, extraNoiseTiers]);
-
-  // Prominent Save Path Picker (Phase 2 Priority 5)
-  const handlePickSaveDirectory = useCallback(async () => {
+  async function pickSaveDirectory() {
     const win = window as Window & {
       showDirectoryPicker?: (opts?: { mode?: 'readwrite' }) => Promise<BoundDirHandle>;
     };
     if (!win.showDirectoryPicker) {
-      showToast('当前浏览器环境不支持本地文件夹选择，请使用「导出 ZIP」');
+      setTaskError('当前浏览器不支持选择本地文件夹。请在 Edge 或 Chrome 中打开，或分批导出 ZIP。');
       return null;
     }
     try {
@@ -941,116 +941,59 @@ export default function App() {
       showToast(`已绑定保存路径：${handle.name ?? '本地目录'}`);
       return handle;
     } catch (err) {
-      if ((err as { name?: string })?.name !== 'AbortError') {
-        showToast(`选择保存路径失败: ${err instanceof Error ? err.message : String(err)}`);
-      }
+      if (!isCancelled(err)) setTaskError('选择保存路径失败。' + describeError(err));
       return null;
     }
-  }, [showToast]);
+  }
 
-  const handleExportToBoundOrPickFolder = useCallback(async () => {
-    closePopoverById('header-export-pop');
-    if (samples.length === 0 || isExporting) return;
-    let targetHandle = boundDirHandle;
-    if (!targetHandle) {
-      targetHandle = await handlePickSaveDirectory();
-      if (!targetHandle) return;
-    }
-    setIsExporting(true);
+  async function handlePickSaveDirectory() {
+    const job = tasks.begin('picker', '选择保存路径');
+    if (!job) return;
+    setTaskError('');
     try {
-      const files = await buildExportFileTree();
-      await writeDatasetToDirectory(targetHandle, files);
-      showToast(
-        `已写入 ${files.length} 个文件至「${targetHandle.name ?? '本地目录'}」(${
-          exportStructureMode === 'concise' ? '简洁结构' : '五合一结构'
-        })`,
-      );
-    } catch (err) {
-      showToast(`目录写入失败: ${err instanceof Error ? err.message : String(err)}`);
+      await pickSaveDirectory();
     } finally {
-      setIsExporting(false);
+      job.finish();
     }
-  }, [
-    samples.length,
-    isExporting,
-    boundDirHandle,
-    handlePickSaveDirectory,
-    buildExportFileTree,
-    exportStructureMode,
-    showToast,
-  ]);
+  }
 
-  const handleExportIncrementalNoiseOnly = useCallback(async () => {
+  async function runExport(target: ExportTarget) {
+    if (!samples.length) return;
+    const job = tasks.begin(target, '准备导出');
+    if (!job) return;
+    setTaskError('');
     closePopoverById('header-export-pop');
-    if (samples.length === 0 || isExporting || exportStructureMode !== 'concise') return;
-    const selectedTiers = (['low', 'medium', 'high'] as const).filter(
-      (t) => extraNoiseTiers[t],
-    );
-    const tiersToExport: Exclude<NoisePreset, 'none'>[] =
-      selectedTiers.length > 0
-        ? [...selectedTiers]
-        : batchConfig.noise !== 'none'
-          ? [batchConfig.noise]
-          : ['low'];
-
-    let targetHandle = boundDirHandle;
-    if (!targetHandle) {
-      targetHandle = await handlePickSaveDirectory();
-      if (!targetHandle) return;
-    }
-
-    setIsExporting(true);
     try {
-      const ordered = [...samples].reverse();
-      const targets = await verifyIncrementalTarget(targetHandle, ordered);
-      const allFiles = [];
-      for (const tier of tiersToExport) {
-        const blobList: FileData[] = [];
-        for (const s of ordered) {
-          if (s.noisePreset === tier && s.noisyBlob) {
-            blobList.push(s.noisyBlob);
-          } else {
-            blobList.push(
-              await synthesizeNoisyBlobFromClean(
-                s.cleanBlob,
-                s.resolution,
-                s.colorMode,
-                tier,
-                s.imageFormat,
-                tierNoiseSeed(s.noiseSeed, tier),
-              ),
-            );
-          }
-        }
-        allFiles.push(...buildIncrementalNoiseFiles(ordered, tier, blobList, targets));
+      const directory = target === 'zip' ? null : boundDirHandle ?? await pickSaveDirectory();
+      if (target !== 'zip' && !directory) return;
+      const tiers: Exclude<NoisePreset, 'none'>[] = target === 'incremental' && !selectedTiers.length
+        ? [batchConfig.noise === 'none' ? 'low' : batchConfig.noise]
+        : selectedTiers;
+      const files = await prepareExport({
+        target,
+        samples: [...samples].reverse(),
+        mode: exportStructureMode,
+        trainSplitRatio: batchConfig.trainSplitRatio,
+        tiers,
+        directory: directory ?? undefined,
+        maxAdditionalBytes: availableBytes,
+        signal: job.signal,
+        report: job.report,
+      });
+      job.signal.throwIfAborted();
+      if (directory) {
+        const result = await writeDatasetToDirectory(directory, files, (done, total, phase) => {
+          job.report(phase === 'checking' ? '检查目录冲突' : '写入文件', done, total);
+        }, job.signal);
+        showToast(`已写入 ${result.written} 个文件，跳过 ${result.skipped} 个相同文件`);
+        return;
       }
-      await writeDatasetToDirectory(targetHandle, allFiles);
-      showToast(
-        `已复用干净原图向「${targetHandle.name ?? '本地目录'}」增量写入 ${allFiles.length} 张噪声图`,
-      );
-    } catch (err) {
-      showToast(`增量噪声写入失败: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      setIsExporting(false);
-    }
-  }, [
-    samples,
-    isExporting,
-    exportStructureMode,
-    extraNoiseTiers,
-    batchConfig.noise,
-    boundDirHandle,
-    handlePickSaveDirectory,
-    showToast,
-  ]);
 
-  const handleExportZip = useCallback(async () => {
-    closePopoverById('header-export-pop');
-    if (samples.length === 0 || isExporting) return;
-    setIsExporting(true);
-    try {
-      const files = await buildExportFileTree();
-      const blob = await buildZipInBackground(files);
+      job.report('打包 ZIP', 0, files.length);
+      const blob = await buildZipInBackground(
+        files, (done, total) => job.report('打包 ZIP', done, total), job.signal,
+      );
+      job.signal.throwIfAborted();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
@@ -1061,17 +1004,21 @@ export default function App() {
       a.click();
       a.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 8000);
-      showToast(
-        `已导出 ZIP (${samples.length} 张 · ${
-          exportStructureMode === 'concise' ? '简洁目录结构' : '五合一多任务'
-        })`,
-      );
+      showToast(`已发起 ZIP 下载 · ${files.length} 个文件 · ${formatSize(blob.size)}`);
     } catch (err) {
-      showToast(`导出失败: ${err instanceof Error ? err.message : String(err)}`);
+      if (isCancelled(err)) {
+        showToast(target === 'zip' ? '已取消打包' : '已取消导出，保留已写文件，可按原设置重试');
+      } else {
+        setTaskError('导出未完成。' + describeError(err));
+      }
     } finally {
-      setIsExporting(false);
+      job.finish();
     }
-  }, [samples.length, isExporting, buildExportFileTree, exportStructureMode, showToast]);
+  }
+
+  const handleExportToBoundOrPickFolder = () => void runExport('folder');
+  const handleExportIncrementalNoiseOnly = () => void runExport('incremental');
+  const handleExportZip = () => void runExport('zip');
 
   const toggleCheckedModel = (id: string) => {
     setCheckedModelIds((prev) => {
@@ -1115,9 +1062,12 @@ export default function App() {
     : 0;
 
   const targetModelCount = checkedModels.length || (activeModel ? 1 : 0);
-  const expectedPositiveCount = targetModelCount * batchConfig.samplesPerModel;
+  const expectedPositiveCount = batchIssue ? 0 : targetModelCount * batchConfig.samplesPerModel;
   const expectedTotalCount =
     expectedPositiveCount + Math.round(expectedPositiveCount * batchConfig.negativeRatio);
+  const filesPerFrame = (exportStructureMode === 'concise' ? 3 + selectedTiers.length : 6)
+    + Number(batchConfig.includeMasks) + Number(batchConfig.noise !== 'none');
+  const mayExceedZip = estimate.count + expectedTotalCount * filesPerFrame > ZIP_MAX_ENTRIES;
 
   const activeSampleNoise: NoisePreset =
     samples.length > 0 ? samples[0].noisePreset : batchConfig.noise;
@@ -1202,6 +1152,7 @@ export default function App() {
           <button
             type="button"
             className={`btn-ghost-sm path-picker-btn ${boundDirHandle ? 'bound' : ''}`}
+            disabled={busy}
             onClick={handlePickSaveDirectory}
             title={
               boundDirHandle
@@ -1218,15 +1169,15 @@ export default function App() {
             <button
               type="button"
               className="btn-primary-sm split-main"
-              disabled={samples.length === 0 || isExporting || isReNoising || Boolean(batchProgress)}
-              onClick={boundDirHandle ? handleExportToBoundOrPickFolder : handleExportZip}
+              disabled={!samples.length || busy}
+              onClick={boundDirHandle || estimate.warning ? handleExportToBoundOrPickFolder : handleExportZip}
             >
-              {boundDirHandle ? '写入该目录' : '导出 ZIP'}
+              {boundDirHandle ? '写入该目录' : estimate.warning ? '写入文件夹' : '导出 ZIP'}
             </button>
             <button
               type="button"
               className="btn-primary-sm split-caret anchor-header-export"
-              disabled={isExporting || isReNoising || Boolean(batchProgress)}
+              disabled={busy}
               popoverTarget="header-export-pop"
               aria-label="导出结构与更多数据集操作"
               onPointerDown={(e) =>
@@ -1291,10 +1242,16 @@ export default function App() {
             ))}
 
             <div className="popover-divider" />
+            {samples.length > 0 && (
+              <div className="export-estimate" role="status">
+                <span className="mono">{estimate.count.toLocaleString()} 个文件 · 至少 {formatSize(estimate.knownBytes)}</span>
+                {estimate.warning && <div className="input-warning">{estimate.warning} 请写入文件夹或分批导出。</div>}
+              </div>
+            )}
             <button
               type="button"
               className="popover-menu-item"
-              disabled={samples.length === 0 || isExporting}
+              disabled={samples.length === 0 || busy}
               onClick={handleExportToBoundOrPickFolder}
             >
               {boundDirHandle
@@ -1304,7 +1261,7 @@ export default function App() {
             <button
               type="button"
               className="popover-menu-item"
-              disabled={samples.length === 0 || isExporting || exportStructureMode !== 'concise'}
+              disabled={samples.length === 0 || busy || exportStructureMode !== 'concise'}
               onClick={handleExportIncrementalNoiseOnly}
             >
               仅增量写入噪声图像（简洁结构）…
@@ -1312,7 +1269,7 @@ export default function App() {
             <button
               type="button"
               className="popover-menu-item"
-              disabled={samples.length === 0 || isExporting}
+              disabled={!samples.length || busy || Boolean(estimate.warning)}
               onClick={handleExportZip}
             >
               下载 ZIP 压缩包
@@ -1321,7 +1278,7 @@ export default function App() {
             <button
               type="button"
               className="popover-menu-item danger"
-              disabled={samples.length === 0}
+              disabled={!samples.length || busy}
               onClick={openConfirmClearDialog}
             >
               清空当前数据集…
@@ -1478,7 +1435,28 @@ export default function App() {
 
         {/* Center Content-First Stage */}
         <main ref={mainStageRef} tabIndex={-1} className="center-stage">
-          {batchProgress && workspaceTab !== 'viewfinder' && (
+          {task && ['zip', 'folder', 'incremental', 'noise'].includes(task.kind) && (
+            <div className="global-batch-bar task-status" role="status">
+              <span>{task.cancelling ? '正在停止…' : task.phase}</span>
+              <progress
+                aria-label={task.phase}
+                max={task.total || 1}
+                value={task.total ? task.done : undefined}
+              />
+              {task.total > 0 && <span className="mono">{task.done}/{task.total}</span>}
+              <button type="button" className="btn-danger-ghost" disabled={task.cancelling}
+                onClick={() => tasks.cancel()}>
+                取消
+              </button>
+            </div>
+          )}
+          {taskError && (
+            <div className="global-batch-bar task-error" role="alert">
+              <span>{taskError}</span>
+              <button type="button" className="btn-ghost-sm" onClick={() => setTaskError('')}>关闭</button>
+            </div>
+          )}
+          {batchProgress && (workspaceTab !== 'viewfinder' || rightTab !== 'batch') && (
             <div className="global-batch-bar">
               <div className="global-batch-info">
                 <span className="vf-spinner" style={{ width: '13px', height: '13px' }} />
@@ -1496,8 +1474,8 @@ export default function App() {
                   }}
                 />
               </div>
-              <button type="button" className="btn-danger-ghost" onClick={handleStopBatch}>
-                停止
+              <button type="button" className="btn-danger-ghost" disabled={task?.cancelling} onClick={handleStopBatch}>
+                {task?.cancelling ? '正在停止…' : '停止'}
               </button>
             </div>
           )}
@@ -1513,7 +1491,7 @@ export default function App() {
               manual={manual}
               backdropSeed={backdropSeed}
               isActive={workspaceTab === 'viewfinder'}
-              isCapturing={isCapturing || isReNoising}
+              isCapturing={busy}
               autoTurntable={autoTurntable}
               setAutoTurntable={setAutoTurntable}
               isPreviewingTrajectory={isPreviewingTrajectory}
@@ -1686,7 +1664,7 @@ export default function App() {
                           <button
                             key={np}
                             type="button"
-                            disabled={isReNoising || isCapturing || isExporting || Boolean(batchProgress)}
+                            disabled={busy}
                             className={`seg-btn ${activeSampleNoise === np ? 'active' : ''}`}
                             onClick={() => void handleSwitchDatasetNoise(np)}
                           >
@@ -1697,7 +1675,7 @@ export default function App() {
                       <button
                         type="button"
                         className="btn-danger-ghost"
-                        disabled={isReNoising}
+                        disabled={busy}
                         onClick={openConfirmClearDialog}
                       >
                         清空
@@ -1721,7 +1699,7 @@ export default function App() {
                     <button
                       type="button"
                       className="btn-primary-pill"
-                      disabled={Boolean(batchProgress)}
+                      disabled={busy}
                       onClick={handleStartBatch}
                     >
                       快速合成样本
@@ -1819,7 +1797,7 @@ export default function App() {
                           <button
                             type="button"
                             className="card-del-btn"
-                            disabled={isReNoising}
+                            disabled={busy}
                             aria-label="删除样本"
                             onClick={(e) => {
                               e.stopPropagation();
@@ -1851,7 +1829,7 @@ export default function App() {
               splitPlan={splitPlan}
               onGoCapture={() => switchWorkspace('viewfinder')}
               onRunAutoSupplement={handleAutoSupplement}
-              isBatchRunning={Boolean(batchProgress)}
+              isBatchRunning={busy}
               theme={effectiveTheme}
             />
           )}
@@ -1912,6 +1890,7 @@ export default function App() {
                         key={r.id}
                         type="button"
                         className={`recipe-card ${activeRecipeId === r.id ? 'active' : ''}`}
+                        disabled={busy}
                         onClick={() => {
                           setActiveRecipeId(r.id);
                           setBatchConfig((prev) => ({ ...prev, ...r.patch }));
@@ -1960,17 +1939,14 @@ export default function App() {
                       <span>每款采集张数</span>
                       <input
                         type="number"
-                        min={1}
-                        max={1000}
+                        min={CAPTURE_LIMITS.samplesPerModel[0]}
+                        max={CAPTURE_LIMITS.samplesPerModel[1]}
                         className="num-input mono"
-                        value={batchConfig.samplesPerModel}
+                        value={inputNumber(batchConfig.samplesPerModel)}
                         onChange={(e) =>
                           setBatchConfig((p) => ({
                             ...p,
-                            samplesPerModel: Math.max(
-                              1,
-                              Math.min(1000, Math.trunc(Number(e.target.value)) || 1),
-                            ),
+                              samplesPerModel: e.target.valueAsNumber,
                           }))
                         }
                       />
@@ -1979,7 +1955,7 @@ export default function App() {
                     <div className="batch-scope-row">
                       <span>
                         已选 <strong className="mono">{targetModelCount}</strong> 款 · 预计{' '}
-                        <strong className="mono">{expectedTotalCount}</strong> 张
+                        <strong className="mono">{batchIssue ? '—' : expectedTotalCount}</strong> 张
                       </span>
                       <div className="batch-select-links">
                         <button
@@ -2003,6 +1979,26 @@ export default function App() {
                       </div>
                     </div>
 
+                    <label className="field-row cache-meter" title="仅统计原图、噪声图、掩膜和缩略图的 Blob 大小，不含画布和显存">
+                      <span>图像缓存 <strong className="mono">{formatSize(usedBytes)}</strong></span>
+                      <select
+                        className="auto-select mono"
+                        aria-label="图像缓存预算"
+                        value={budgetMiB}
+                        disabled={busy}
+                        onChange={(e) => setBudgetMiB(Number(e.target.value))}
+                      >
+                        {[512, 1024, 2048, 4096].map((size) => (
+                          <option key={size} value={size} disabled={usedBytes > size * MIB}>
+                            {size < 1024 ? '512 MiB' : size / 1024 + ' GiB'}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {!batchProgress && batchIssue && <div role="alert" className="input-warning">{batchIssue}</div>}
+                    {!batchProgress && !batchIssue && (mayExceedZip || estimate.warning) && (
+                      <div className="input-warning">预计超出 ZIP 容量，请分批合成或直接写入文件夹。</div>
+                    )}
                     {batchProgress ? (
                       <div className="batch-progress-box">
                         <div className="progress-meta">
@@ -2024,19 +2020,20 @@ export default function App() {
                         <button
                           type="button"
                           className="btn-stop-batch"
+                          disabled={task?.cancelling}
                           onClick={handleStopBatch}
                         >
-                          停止合成
+                          {task?.cancelling ? '正在停止…' : '停止合成'}
                         </button>
                       </div>
                     ) : (
                       <button
                         type="button"
                         className="btn-run-batch"
-                        disabled={isCapturing || isReNoising}
+                        disabled={busy || !!batchIssue || !targetModelCount}
                         onClick={handleStartBatch}
                       >
-                        开始合成 ({expectedTotalCount} 张)
+                        {batchIssue ? '请修正参数' : `开始合成 (${expectedTotalCount} 张)`}
                       </button>
                     )}
                   </div>
@@ -2114,10 +2111,10 @@ export default function App() {
                         <button
                           type="button"
                           className="btn-ghost-sm"
-                          disabled={batchConfig.trajectoryWaypoints.length < 2}
+                          disabled={!!trajectoryIssue || busy}
                           onClick={() => {
                             setIsRecordingTrajectory(false);
-                              setAutoTurntable(false);
+                            setAutoTurntable(false);
                             setIsPreviewingTrajectory((v) => !v);
                           }}
                         >
@@ -2136,6 +2133,7 @@ export default function App() {
                           max={1}
                           step={0.01}
                           value={trajectoryProgress}
+                          disabled={!!trajectoryIssue || busy}
                           onChange={(e) => handleScrubTrajectory(Number(e.target.value))}
                         />
                       </div>
@@ -2193,9 +2191,9 @@ export default function App() {
                                     type="number"
                                     step={5}
                                     className="mono"
-                                    value={wp.eulerDeg[aIdx]}
+                                    value={inputNumber(wp.eulerDeg[aIdx])}
                                     onChange={(e) => {
-                                      const val = Number(e.target.value) || 0;
+                                      const val = e.target.valueAsNumber;
                                       setBatchConfig((p) => {
                                         const next = [...p.trajectoryWaypoints];
                                         const nextEuler: [number, number, number] = [
@@ -2213,13 +2211,13 @@ export default function App() {
                                 <span>km</span>
                                 <input
                                   type="number"
-                                  min={1}
-                                  max={150}
-                                  step={1}
+                                  min={CAPTURE_LIMITS.distanceKm[0]}
+                                  max={CAPTURE_LIMITS.distanceKm[1]}
+                                  step={0.1}
                                   className="mono"
-                                  value={wp.distanceKm}
+                                  value={inputNumber(wp.distanceKm)}
                                   onChange={(e) => {
-                                    const val = Math.max(1, Number(e.target.value) || 20);
+                                    const val = e.target.valueAsNumber;
                                     setBatchConfig((p) => {
                                       const next = [...p.trajectoryWaypoints];
                                       next[idx] = { ...next[idx], distanceKm: val };
@@ -2276,7 +2274,7 @@ export default function App() {
                           <button
                             key={np}
                             type="button"
-                            disabled={isReNoising || isCapturing || isExporting || Boolean(batchProgress)}
+                            disabled={busy}
                             className={`seg-btn ${activeSampleNoise === np ? 'active' : ''}`}
                             onClick={() => void handleSwitchDatasetNoise(np)}
                           >
@@ -2326,35 +2324,35 @@ export default function App() {
                         </div>
                       </div>
 
-                      {batchConfig.opticsMode === 'physical_fixed' && (
+                      {(batchConfig.opticsMode === 'physical_fixed' || opticsIssue) && (
                         <div className="field-row">
                           <span>焦距 / 靶面 (mm)</span>
                           <div className="dual-num">
                             <input
                               type="number"
-                              min={10}
-                              max={5000}
+                              min={CAPTURE_LIMITS.focalLengthMm[0]}
+                              max={CAPTURE_LIMITS.focalLengthMm[1]}
                               className="num-input mono"
-                              value={batchConfig.focalLengthMm}
+                              value={inputNumber(batchConfig.focalLengthMm)}
                               onChange={(e) =>
                                 setBatchConfig((p) => ({
                                   ...p,
-                                  focalLengthMm: Math.max(10, Number(e.target.value) || 1200),
+                                  focalLengthMm: e.target.valueAsNumber,
                                 }))
                               }
                             />
                             <span>/</span>
                             <input
                               type="number"
-                              min={1}
-                              max={50}
+                              min={CAPTURE_LIMITS.sensorSizeMm[0]}
+                              max={CAPTURE_LIMITS.sensorSizeMm[1]}
                               step={0.1}
                               className="num-input mono"
-                              value={batchConfig.sensorSizeMm}
+                              value={inputNumber(batchConfig.sensorSizeMm)}
                               onChange={(e) =>
                                 setBatchConfig((p) => ({
                                   ...p,
-                                  sensorSizeMm: Math.max(1, Number(e.target.value) || 7.06),
+                                  sensorSizeMm: e.target.valueAsNumber,
                                 }))
                               }
                             />
@@ -2435,10 +2433,12 @@ export default function App() {
                         <span>随机种子</span>
                         <input
                           type="number"
-                          className="num-input mono"
-                          value={batchConfig.seed}
+                          min={CAPTURE_LIMITS.seed[0]}
+                          max={CAPTURE_LIMITS.seed[1]}
+                          className="num-input mono seed-input"
+                          value={inputNumber(batchConfig.seed)}
                           onChange={(e) =>
-                            setBatchConfig((p) => ({ ...p, seed: Number(e.target.value) || 42 }))
+                            setBatchConfig((p) => ({ ...p, seed: e.target.valueAsNumber }))
                           }
                         />
                       </div>
@@ -2459,15 +2459,15 @@ export default function App() {
                         <div className="dual-num">
                           <input
                             type="number"
-                            min={1}
-                            max={150}
+                            min={CAPTURE_LIMITS.batchDistanceKm[0]}
+                            max={CAPTURE_LIMITS.batchDistanceKm[1]}
                             className="num-input mono"
-                            value={batchConfig.distanceRangeKm[0]}
+                            value={inputNumber(batchConfig.distanceRangeKm[0])}
                             onChange={(e) =>
                               setBatchConfig((p) => ({
                                 ...p,
                                 distanceRangeKm: [
-                                  Math.min(150, Math.max(1, Number(e.target.value) || 10)),
+                                  e.target.valueAsNumber,
                                   p.distanceRangeKm[1],
                                 ],
                               }))
@@ -2476,16 +2476,16 @@ export default function App() {
                           <span>~</span>
                           <input
                             type="number"
-                            min={1}
-                            max={150}
+                            min={CAPTURE_LIMITS.batchDistanceKm[0]}
+                            max={CAPTURE_LIMITS.batchDistanceKm[1]}
                             className="num-input mono"
-                            value={batchConfig.distanceRangeKm[1]}
+                            value={inputNumber(batchConfig.distanceRangeKm[1])}
                             onChange={(e) =>
                               setBatchConfig((p) => ({
                                 ...p,
                                 distanceRangeKm: [
                                   p.distanceRangeKm[0],
-                                  Math.min(150, Math.max(1, Number(e.target.value) || 30)),
+                                  e.target.valueAsNumber,
                                 ],
                               }))
                             }
@@ -2552,6 +2552,7 @@ export default function App() {
                         <select
                           className="auto-select"
                           value={batchConfig.noise}
+                          disabled={task?.kind === 'noise'}
                           onChange={(e) =>
                             setBatchConfig((p) => ({
                               ...p,
@@ -2576,8 +2577,8 @@ export default function App() {
                         <input
                           type="range"
                           min={0}
-                          max={0.95}
-                          step={0.04}
+                          max={CAPTURE_LIMITS.shift[1]}
+                          step={0.01}
                           value={batchConfig.maxShiftRatio}
                           onChange={(e) =>
                             setBatchConfig((p) => ({
@@ -2599,7 +2600,7 @@ export default function App() {
                           type="range"
                           min={0}
                           max={0.25}
-                          step={0.02}
+                          step={0.01}
                           value={batchConfig.negativeRatio}
                           onChange={(e) =>
                             setBatchConfig((p) => ({
@@ -2765,8 +2766,8 @@ export default function App() {
                       </div>
                       <input
                         type="range"
-                        min={2}
-                        max={90}
+                        min={CAPTURE_LIMITS.distanceKm[0]}
+                        max={CAPTURE_LIMITS.distanceKm[1]}
                         step={0.5}
                         value={manual.distanceKm}
                         onChange={(e) =>
@@ -2785,9 +2786,9 @@ export default function App() {
                       <div className="dual-range-row">
                         <input
                           type="range"
-                          min={-0.85}
-                          max={0.85}
-                          step={0.02}
+                          min={CAPTURE_LIMITS.shift[0]}
+                          max={CAPTURE_LIMITS.shift[1]}
+                          step={0.01}
                           aria-label="水平偏心"
                           value={manual.shiftX}
                           onChange={(e) =>
@@ -2796,9 +2797,9 @@ export default function App() {
                         />
                         <input
                           type="range"
-                          min={-0.85}
-                          max={0.85}
-                          step={0.02}
+                          min={CAPTURE_LIMITS.shift[0]}
+                          max={CAPTURE_LIMITS.shift[1]}
+                          step={0.01}
                           aria-label="垂直偏心"
                           value={manual.shiftY}
                           onChange={(e) =>
@@ -3031,6 +3032,7 @@ export default function App() {
                         <select
                           className="auto-select"
                           value={manual.noise}
+                          disabled={task?.kind === 'noise'}
                           onChange={(e) =>
                             handleManualChange({ noise: e.target.value as NoisePreset })
                           }
@@ -3092,6 +3094,7 @@ export default function App() {
             : 0
         }
         onClose={() => setInspectingId(null)}
+        deleteDisabled={busy}
         onDelete={handleDeleteSample}
         onNavigate={navigateInspector}
       />

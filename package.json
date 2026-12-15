@@ -1,7 +1,7 @@
 {
   "name": "orbitallens-studio",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "OrbitalLens Studio — 空间目标视觉与姿态训练集合成工坊 (YOLO / COCO / 6-DoF Pose / Mask)",
   "type": "module",
   "scripts": {

@@ -11,10 +11,12 @@ import {
   configureCalibratedCamera,
   configureSolarLighting,
   loadCachedSatelliteModel,
+  releaseCachedSatelliteModel,
   type LoadedSatelliteAsset,
 } from '../core/captureEngine.ts';
 import { computeSolarPhaseAngleDeg, projectTargetAnnotations } from '../core/projection.ts';
 import { computeSixSphericalAngles } from '../core/poseTruth.ts';
+import { CAPTURE_LIMITS } from '../core/validation.ts';
 import {
   drawOpticalStrayLight,
   drawSpaceBackdrop,
@@ -595,9 +597,12 @@ export default function OpticalViewfinder({
     const maxAniso = rendererRef.current?.capabilities.getMaxAnisotropy() ?? 16;
     loadCachedSatelliteModel(model, maxAniso)
       .then((asset) => {
-        if (cancelled) return;
         const targetGroup = targetGroupRef.current;
-        if (!targetGroup) return;
+        if (cancelled || !targetGroup) {
+          releaseCachedSatelliteModel(asset);
+          return;
+        }
+        activeAssetRef.current = asset;
         targetGroup.clear();
         targetGroup.add(asset.templateScene.clone(true));
 
@@ -606,7 +611,6 @@ export default function OpticalViewfinder({
         targetGroup.add(axes);
         axesHelperRef.current = axes;
 
-        activeAssetRef.current = asset;
         setLoadingState('ready');
       })
       .catch((err) => {
@@ -617,6 +621,11 @@ export default function OpticalViewfinder({
 
     return () => {
       cancelled = true;
+      targetGroupRef.current?.clear();
+      axesHelperRef.current?.dispose();
+      axesHelperRef.current = null;
+      if (activeAssetRef.current) releaseCachedSatelliteModel(activeAssetRef.current);
+      activeAssetRef.current = null;
     };
   }, [model]);
 
@@ -733,8 +742,8 @@ export default function OpticalViewfinder({
       } else if (dragState.mode === 'shift') {
         const refSide = Math.max(240, Math.min(stageSize.width, stageSize.height));
         const scale = 2.0 / refSide;
-        const nextX = Number(Math.max(-0.88, Math.min(0.88, cur.shiftX + dx * scale)).toFixed(3));
-        const nextY = Number(Math.max(-0.88, Math.min(0.88, cur.shiftY + dy * scale)).toFixed(3));
+        const nextX = Number(THREE.MathUtils.clamp(cur.shiftX + dx * scale, ...CAPTURE_LIMITS.shift).toFixed(3));
+        const nextY = Number(THREE.MathUtils.clamp(cur.shiftY + dy * scale, ...CAPTURE_LIMITS.shift).toFixed(3));
         latestOnManualChange.current({ shiftX: nextX, shiftY: nextY });
         maybeRecordPose(cur.eulerDeg, cur.distanceKm, nextX, nextY, false);
       } else if (dragState.mode === 'sun') {
@@ -764,7 +773,7 @@ export default function OpticalViewfinder({
       e.preventDefault();
       const cur = latestManual.current;
       const factor = Math.exp(e.deltaY * 0.0012);
-      const nextDist = Number(Math.max(0.5, Math.min(150, cur.distanceKm * factor)).toFixed(2));
+      const nextDist = Number(THREE.MathUtils.clamp(cur.distanceKm * factor, ...CAPTURE_LIMITS.distanceKm).toFixed(2));
       latestOnManualChange.current({ distanceKm: nextDist });
       maybeRecordPose(cur.eulerDeg, nextDist, cur.shiftX, cur.shiftY, false);
     };
