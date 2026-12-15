@@ -27,6 +27,7 @@ interface ManifestRow {
   id: string;
   filename: string;
   model_id: string;
+  is_truncated: boolean;
   resolution: number;
   color_mode: string;
   noise_base_seed: number;
@@ -87,6 +88,7 @@ export async function withConciseManifest(
       id: sample.id,
       filename,
       model_id: sample.modelId,
+      is_truncated: sample.isTruncated,
       resolution: sample.resolution,
       color_mode: sample.colorMode,
       noise_base_seed: sample.noiseSeed,

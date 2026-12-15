@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CapturedSample } from '../types.ts';
+import { serializeYoloPoseKeypoints } from '../core/exporter.ts';
 import { buildPoseJsonRecord } from '../core/poseTruth.ts';
 import { OBB_EDGES } from './OpticalViewfinder.tsx';
 
@@ -140,23 +141,9 @@ export default function DatasetInspectorModal({
   const yoloPoseLine =
     !sample || isNeg
       ? ''
-      : `${yoloDetLine} ${sample.keypoints
-          .map(
-            (kp) =>
-              `${Math.max(0, Math.min(1, kp.uNorm)).toFixed(6)} ${Math.max(0, Math.min(1, kp.vNorm)).toFixed(6)} ${kp.inFrame ? 2 : 1}`,
-          )
-          .join(' ')}`;
+      : `${yoloDetLine} ${serializeYoloPoseKeypoints(sample)}`;
   const poseJsonText = sample
-    ? JSON.stringify(
-        buildPoseJsonRecord(sample.pose, {
-          modelId: sample.modelId,
-          modelName: sample.modelName,
-          resolution: sample.resolution,
-          isNegative: sample.isNegative,
-        }),
-        null,
-        2,
-      )
+    ? JSON.stringify(buildPoseJsonRecord(sample.pose, sample), null, 2)
     : '';
 
   const activeLabelText =

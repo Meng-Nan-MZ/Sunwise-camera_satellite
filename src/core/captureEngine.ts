@@ -260,9 +260,6 @@ export function configureCalibratedCamera(
 
   camera.fov = fovDeg;
   camera.aspect = aspect;
-  // Tight near/far slab around target eliminates depth-buffer Z-fighting on thin solar arrays at 20+ km
-  camera.near = Math.max(0.05, distanceM - sphereRadius * 8);
-  camera.far = distanceM + sphereRadius * 10;
   camera.position.set(0, 0, distanceM);
   camera.up.set(0, 1, 0);
 
@@ -309,8 +306,16 @@ export function configureCalibratedCamera(
   const lookX = midX - clampedX * maxOffsetXM;
   const lookY = midY + clampedY * maxOffsetYM;
   camera.lookAt(lookX, lookY, midZ);
-  camera.updateProjectionMatrix();
   camera.updateMatrixWorld(true);
+
+  // Panning changes axial depth. Rotate the model-local sphere into the final
+  // camera frame and leave a small margin for GPU floating-point precision.
+  const centerDepth = -cornerTmp.copy(geometry.boundingSphere.center)
+    .applyQuaternion(targetQuat).applyMatrix4(camera.matrixWorldInverse).z;
+  const paddedRadius = sphereRadius * 1.05;
+  camera.near = Math.max(0.05, centerDepth - paddedRadius);
+  camera.far = Math.max(camera.near + 0.1, centerDepth + paddedRadius);
+  camera.updateProjectionMatrix();
 
   return fovDeg;
 }
@@ -453,20 +458,51 @@ function keepWithinBudget(sample: CapturedSample, bytes: number) {
   return sample;
 }
 
+/** Use the final camera transform for annotations and pose, including off-center pan. */
+export function buildCapturedPose(
+  projected: ReturnType<typeof projectTargetAnnotations>,
+  fovDeg: number,
+  opts: Pick<CaptureFrameOptions,
+    'opticsMode' | 'distanceKm' | 'resolution' | 'payloadMountEulerDeg' |
+    'sunAzimuthDeg' | 'sunElevationDeg' | 'sunIntensity'>,
+): CapturedSample['pose'] {
+  return {
+    opticsMode: opts.opticsMode,
+    quaternionXYZW: projected.cameraQuaternionXYZW,
+    translationCamM: projected.translationCamM,
+    satQuatWXYZ: projected.satQuatWXYZ,
+    camQuatWXYZ: projected.camQuatWXYZ,
+    sixAngles: projected.sixAngles,
+    payloadMountMatrix: buildPayloadMountMatrix(opts.payloadMountEulerDeg),
+    distanceKm: opts.distanceKm,
+    fovDeg,
+    cameraIntrinsicsK: buildCameraIntrinsics(fovDeg, opts.resolution, opts.resolution),
+    sunAzimuthDeg: Number(opts.sunAzimuthDeg.toFixed(2)),
+    sunElevationDeg: Number(opts.sunElevationDeg.toFixed(2)),
+    sunIntensity: Number(opts.sunIntensity.toFixed(2)),
+    solarPhaseDeg: computeSolarPhaseAngleDeg(opts.sunAzimuthDeg, opts.sunElevationDeg),
+    viewDirectionBody: projected.viewDirectionBody,
+  };
+}
+
 export function visibleTargetAnnotations(
-  projected: Pick<ReturnType<typeof projectTargetAnnotations>, 'bbox' | 'obb'>,
+  projected: Pick<ReturnType<typeof projectTargetAnnotations>, 'bbox' | 'obb' | 'isTruncated'>,
   rgba: Uint8ClampedArray,
   resolution: number,
+  allowEdgeTruncation = false,
 ) {
-  const { bbox, obb } = projected;
+  const { bbox, obb, isTruncated } = projected;
   if (!bbox || !obb) {
     throw new InvisibleTargetError('目标在画外或投影宽高不足 1 像素，请缩短距离或增大焦距。');
+  }
+  if (isTruncated && !allowEdgeTruncation) {
+    throw new InvisibleTargetError('目标超出画面且未允许边缘截断，请增大距离、减小焦距或调整构图。');
   }
   const mask = extractMaskPolygon(rgba, resolution, resolution, bbox);
   if (mask.foregroundPixels < 4) {
     throw new InvisibleTargetError('目标可见像素不足 4 个，请调整距离、焦距或构图。');
   }
-  return { bbox, obb, ...mask };
+  return { bbox, obb, isTruncated, ...mask };
 }
 
 /**
@@ -592,6 +628,7 @@ export class OrbitalCaptureEngine {
    */
   private async renderFrame(
     opts: CaptureFrameOptions,
+    useEdgeOffsets = opts.allowEdgeTruncation,
   ): Promise<{ done: Promise<CapturedSample> }> {
     validateCaptureOptions(opts);
     this.ensureInitialized();
@@ -652,7 +689,7 @@ export class OrbitalCaptureEngine {
         opticsMode: opts.opticsMode,
         focalLengthMm: opts.focalLengthMm,
         sensorSizeMm: opts.sensorSizeMm,
-        allowEdgeTruncation: opts.allowEdgeTruncation,
+        allowEdgeTruncation: useEdgeOffsets,
       },
     );
 
@@ -678,8 +715,8 @@ export class OrbitalCaptureEngine {
     mCtx.clearRect(0, 0, res, res);
     mCtx.drawImage(renderer.domElement, 0, 0);
     const rawRgba = mCtx.getImageData(0, 0, res, res);
-    const { bbox, obb, polygonNorm, foregroundPixels } =
-      visibleTargetAnnotations(projected, rawRgba.data, res);
+    const { bbox, obb, isTruncated, polygonNorm, foregroundPixels } =
+      visibleTargetAnnotations(projected, rawRgba.data, res, opts.allowEdgeTruncation);
     const foregroundRatio = foregroundPixels / (res * res);
     // Ownership of the (already fully consumed) RGBA copy moves to the worker for mask encoding.
     const maskRgba = opts.includeMask ? (rawRgba.data.buffer as ArrayBuffer) : undefined;
@@ -727,31 +764,7 @@ export class OrbitalCaptureEngine {
       );
     }
 
-    const euler = new THREE.Euler().setFromQuaternion(quat, 'XYZ');
-    const eulerDeg: [number, number, number] = [
-      Number(THREE.MathUtils.radToDeg(euler.x).toFixed(2)),
-      Number(THREE.MathUtils.radToDeg(euler.y).toFixed(2)),
-      Number(THREE.MathUtils.radToDeg(euler.z).toFixed(2)),
-    ];
-    const solarPhaseDeg = computeSolarPhaseAngleDeg(opts.sunAzimuthDeg, opts.sunElevationDeg);
-    const pose = {
-      opticsMode: opts.opticsMode,
-      quaternionXYZW: projected.cameraQuaternionXYZW,
-      satQuatWXYZ: projected.satQuatWXYZ,
-      camQuatWXYZ: projected.camQuatWXYZ,
-      sixAngles: projected.sixAngles,
-      payloadMountMatrix: buildPayloadMountMatrix(opts.payloadMountEulerDeg ?? [0, 0, 0]),
-      eulerDeg,
-      translationCamM: projected.translationCamM,
-      distanceKm: Number(opts.distanceKm.toFixed(3)),
-      fovDeg: Number(fovDeg.toFixed(4)),
-      cameraIntrinsicsK: buildCameraIntrinsics(fovDeg, res, res),
-      sunAzimuthDeg: Number(opts.sunAzimuthDeg.toFixed(2)),
-      sunElevationDeg: Number(opts.sunElevationDeg.toFixed(2)),
-      sunIntensity: Number(opts.sunIntensity.toFixed(2)),
-      solarPhaseDeg,
-      viewDirectionBody: projected.viewDirectionBody,
-    };
+    const pose = buildCapturedPose(projected, fovDeg, opts);
     const keypoints = projected.keypoints;
 
     const readout = runReadout({
@@ -780,6 +793,7 @@ export class OrbitalCaptureEngine {
         exposureScale: opts.exposureScale,
         bbox,
         obb,
+        isTruncated,
         segmentationNorm: polygonNorm,
         foregroundRatio,
         keypoints,
@@ -874,6 +888,7 @@ export class OrbitalCaptureEngine {
         modelId: 'bg_negative',
         modelName: '纯背景负样本 (抗误检)',
         isNegative: true,
+        isTruncated: false,
         resolution: res,
         colorMode: opts.colorMode,
         backdropUsed: opts.backdrop,
@@ -889,12 +904,12 @@ export class OrbitalCaptureEngine {
         keypoints: [],
         pose: {
           opticsMode: 'auto_fit',
-          quaternionXYZW: [0, 0, 0, 1],
+          // Match zeroSatQuat and defaultCamQuat even for an invalid background pose.
+          quaternionXYZW: [1, 0, 0, 0],
           satQuatWXYZ: zeroSatQuat,
           camQuatWXYZ: defaultCamQuat,
           sixAngles: computeSixSphericalAngles(zeroSatQuat, defaultCamQuat),
           payloadMountMatrix: buildPayloadMountMatrix([0, 0, 0]),
-          eulerDeg: [0, 0, 0],
           translationCamM: [0, 0, 0],
           distanceKm: 0,
           fovDeg: 0.4,
@@ -1112,7 +1127,8 @@ export class OrbitalCaptureEngine {
               ? 1 + rng.range(-config.exposureJitter, config.exposureJitter)
               : 1;
 
-          const useTruncation = config.allowEdgeTruncation && rng.next() < 0.2;
+          // Only the offset distribution is randomized. Acceptance uses the batch setting.
+          const useEdgeOffsets = config.allowEdgeTruncation && rng.next() < 0.2;
           const strayLight =
             config.strayLightProb > 0 && rng.next() < config.strayLightProb
               ? rng.range(0.18, 0.65)
@@ -1131,7 +1147,7 @@ export class OrbitalCaptureEngine {
             opticsMode: config.opticsMode,
             focalLengthMm: config.focalLengthMm,
             sensorSizeMm: config.sensorSizeMm,
-            allowEdgeTruncation: useTruncation,
+            allowEdgeTruncation: config.allowEdgeTruncation,
             quaternionXYZW: quat,
             distanceKm,
             shiftX,
@@ -1153,7 +1169,7 @@ export class OrbitalCaptureEngine {
             payloadMountEulerDeg: config.payloadMountEulerDeg,
             seed: frameSeed,
             source: 'batch',
-          }).catch((error: unknown) => {
+          }, useEdgeOffsets).catch((error: unknown) => {
             if (error instanceof InvisibleTargetError) return null;
             throw error;
           });

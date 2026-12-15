@@ -1138,7 +1138,7 @@ export default function OpticalViewfinder({
                   y={Math.max(13, overlay.bbox.ymin - 6)}
                   className="bbox-tag-text"
                 >
-                  {`${classIndex}:${model?.id ?? ''}`}
+                  {`${classIndex}:${model?.isCustom ? model.name : model?.id ?? ''}`}
                 </text>
               </g>
             )}

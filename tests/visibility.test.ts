@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import {
+  configureCalibratedCamera,
   InvisibleTargetError,
   OrbitalCaptureEngine,
   visibleTargetAnnotations,
@@ -33,6 +34,76 @@ function silhouette(count: number) {
   }
   return rgba;
 }
+
+test('wide-angle diagonal pan at 1 km keeps the whole target inside the WebGL depth range', () => {
+  const root = new THREE.Group();
+  // Hubble-sized bounds, with a nonzero local center and a rotated target.
+  root.add(new THREE.Mesh(new THREE.BoxGeometry(11, 12, 17).translate(3, -2, 5)));
+  const geometry = extractModelGeometry(root);
+  root.rotation.set(0.2, -0.5, 0.3);
+  const camera = new THREE.PerspectiveCamera();
+  const radius = geometry.boundingSphere.radius;
+  configureCalibratedCamera(camera, geometry, root.quaternion, radius, 1, 0.95, 0.95, 1, {
+    opticsMode: 'physical_fixed', focalLengthMm: 30, sensorSizeMm: 36,
+  });
+  const projected = projectTargetAnnotations(geometry, root, camera, 1024, 1024);
+  assert.ok(projected.keypoints[0].depthM < 1000 - 8 * radius); // Before the old near plane.
+  assert.ok(projected.bbox && projected.obb);
+  for (const { point } of geometry.keypoints3D) {
+    const world = point.clone().applyMatrix4(root.matrixWorld);
+    const depth = -world.clone().applyMatrix4(camera.matrixWorldInverse).z;
+    assert.ok(camera.near < depth && depth < camera.far);
+    assert.ok(Math.abs(world.project(camera).z) < 1);
+  }
+});
+
+test('mesh and keypoint projections respect both camera clipping planes', () => {
+  const root = new THREE.Mesh(new THREE.PlaneGeometry(4, 2));
+  const geometry = extractModelGeometry(root);
+  const camera = new THREE.PerspectiveCamera(90, 1, 6, 10);
+  for (const distance of [5, 6, 10, 11]) {
+    camera.position.z = distance;
+    const projected = projectTargetAnnotations(geometry, root, camera, side, side);
+    const visible = distance >= camera.near && distance <= camera.far;
+    assert.equal(Boolean(projected.bbox), visible);
+    assert.equal(Boolean(projected.obb), visible);
+    assert.equal(Boolean(projected.unclippedBounds), visible);
+    assert.ok(projected.keypoints.every((point) => point.inFrame === visible));
+  }
+});
+
+test('a centered target larger than the sensor at 1 km requires explicit truncation permission', () => {
+  const root = new THREE.Mesh(new THREE.BoxGeometry(14, 10, 8));
+  const geometry = extractModelGeometry(root);
+  const camera = new THREE.PerspectiveCamera();
+  configureCalibratedCamera(camera, geometry, root.quaternion, geometry.boundingSphere.radius,
+    1, 0, 0, 1, {
+      opticsMode: 'physical_fixed', focalLengthMm: 1200, sensorSizeMm: 7.06,
+      allowEdgeTruncation: false,
+    });
+  const projected = projectTargetAnnotations(geometry, root, camera, side, side);
+  const bounds = projected.unclippedBounds;
+  assert.ok(bounds && bounds.xmin < 0 && bounds.ymin < 0 && bounds.xmax > side && bounds.ymax > side);
+  assert.equal(projected.bbox?.areaRatio, 1);
+  assert.equal(projected.isTruncated, true);
+  const rgba = new Uint8ClampedArray(side * side * 4).fill(255);
+  assert.throws(() => visibleTargetAnnotations(projected, rgba, side, false), InvisibleTargetError);
+  assert.throws(() => visibleTargetAnnotations(projected, rgba, side), InvisibleTargetError);
+  const accepted = visibleTargetAnnotations(projected, rgba, side, true);
+  assert.equal(accepted.isTruncated, true);
+  assert.equal(accepted.foregroundPixels, side * side);
+});
+
+test('truncation distinguishes touching the edge from subpixel overflow before rounding', () => {
+  const touching = project(16, 2);
+  const overflow = project(16, 2, 0.0001);
+  assert.equal(touching.bbox?.xmax, side);
+  assert.equal(overflow.bbox?.xmax, side);
+  assert.ok(overflow.unclippedBounds && overflow.unclippedBounds.xmax > side);
+  assert.equal(touching.isTruncated, false);
+  assert.equal(overflow.isTruncated, true);
+  assert.throws(() => visibleTargetAnnotations(overflow, silhouette(128), side), InvisibleTargetError);
+});
 
 test('a subpixel width or height, or an off-sensor target, cannot produce a positive box', () => {
   // A nonempty mask isolates geometry rejection from the foreground pixel check.

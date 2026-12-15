@@ -25,6 +25,7 @@ import {
   type BatchProgressInfo,
 } from './core/captureEngine.ts';
 import { planDatasetSplit, writeDatasetToDirectory } from './core/exporter.ts';
+import { CustomModelRegistry } from './core/customModels.ts';
 import { buildZipInBackground } from './core/workerClient.ts';
 import {
   CAPTURE_LIMITS, validateManualCamera, validateBatchConfig, validateOptics, validateTrajectory,
@@ -258,6 +259,7 @@ export default function App() {
   );
 
   const [catalog, setCatalog] = useState<SatelliteModel[]>([]);
+  const [customModels, setCustomModels] = useState<CustomModelRegistry | null>(null);
   const [activeModelId, setActiveModelId] = useState<string | null>(null);
   const [checkedModelIds, setCheckedModelIds] = useState<Set<string>>(new Set());
   const [searchQuery, setSearchQuery] = useState('');
@@ -372,7 +374,6 @@ export default function App() {
   const availableBytes = Math.max(0, budgetMiB * MIB - usedBytes);
   const latestSamples = useRef(samples);
   latestSamples.current = samples;
-  const modelUrls = useRef(new Set<string>());
   const batchIssue = useMemo(() => validationIssue(() => validateBatchConfig(batchConfig)), [batchConfig]);
   const opticsIssue = useMemo(() => validationIssue(() => validateOptics(batchConfig)), [batchConfig]);
   const trajectoryIssue = useMemo(
@@ -466,25 +467,38 @@ export default function App() {
       engineRef.current?.dispose();
       engineRef.current = null;
       for (const s of latestSamples.current) revokeSampleUrls(s);
-      for (const url of modelUrls.current) URL.revokeObjectURL(url);
-      modelUrls.current.clear();
     };
   }, [tasks]);
 
   useEffect(() => {
+    let cancelled = false;
+    let registry: CustomModelRegistry | undefined;
     fetch('./catalog.json')
-      .then((r) => r.json())
+      .then(async (r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const items = await r.json();
+        if (!Array.isArray(items)) throw new Error('模型目录格式错误');
+        return items;
+      })
+      .catch((err) => {
+        if (!cancelled) showToast(`加载模型目录失败: ${describeError(err)}`);
+        return [];
+      })
       .then((items: SatelliteModel[]) => {
+        if (cancelled) return;
+        registry = new CustomModelRegistry(items);
+        setCustomModels(registry);
         setCatalog(items);
         if (items.length > 0) {
           const defaultModel = items.find((m) => m.id === 'hubble') ?? items[0];
           setActiveModelId(defaultModel.id);
           setCheckedModelIds(new Set<string>([defaultModel.id]));
         }
-      })
-      .catch((err) => {
-        showToast(`加载模型目录失败: ${err instanceof Error ? err.message : String(err)}`);
       });
+    return () => {
+      cancelled = true;
+      registry?.dispose();
+    };
   }, [showToast]);
 
   // Live 3D Trajectory Preview playback loop
@@ -554,25 +568,11 @@ export default function App() {
     });
   }, [catalog, searchQuery, categoryFilter]);
 
-  const sampleCountByModel = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const s of samples) {
-      counts.set(s.modelId, (counts.get(s.modelId) ?? 0) + 1);
-    }
-    return counts;
-  }, [samples]);
-
-  const splitPlan = useMemo(() => {
-    if (samples.length === 0) {
-      return {
-        classes: [],
-        classIndexByModelId: new Map<string, number>(),
-        trainSamples: [],
-        valSamples: [],
-      };
-    }
-    return planDatasetSplit(samples, batchConfig.trainSplitRatio);
-  }, [samples, batchConfig.trainSplitRatio]);
+  const splitPlan = useMemo(
+    () => planDatasetSplit(samples, batchConfig.trainSplitRatio),
+    [samples, batchConfig.trainSplitRatio],
+  );
+  const { sampleCountByModel } = splitPlan;
 
   const valIdSet = useMemo(
     () => new Set(splitPlan.valSamples.map((s) => s.id)),
@@ -767,7 +767,7 @@ export default function App() {
           availableBytes,
         );
         const status = job.signal.aborted ? '已停止合成' : '合成完成';
-        const warning = skipped ? `，跳过 ${skipped} 张不可见或过小的目标，请检查距离和焦距` : '';
+        const warning = skipped ? `，跳过 ${skipped} 帧（目标未入画、过小或截断不符合设置），请检查距离、焦距和构图` : '';
         showToast(`${status} · 新增 ${captured} 张样本${warning}`);
       } catch (err) {
         setTaskError('合成未完成。' + describeError(err));
@@ -850,35 +850,23 @@ export default function App() {
   );
 
   const handleImportGlb = useCallback(
-    (e: React.ChangeEvent<HTMLInputElement>) => {
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
       const file = e.target.files?.[0];
-      if (!file) return;
-      const baseName = file.name.replace(/\.(glb|gltf)$/i, '');
-      const cleanId =
-        'custom_' +
-        baseName
-          .toLowerCase()
-          .replace(/[^a-z0-9_]+/g, '_')
-          .replace(/^_+|_+$/g, '') +
-        '_' +
-        Math.floor(Math.random() * 1000);
-      const url = URL.createObjectURL(file);
-      modelUrls.current.add(url);
-      const customModel: SatelliteModel = {
-        id: cleanId,
-        name: baseName,
-        configuration: 'custom',
-        radius_m: 6,
-        preview_url: url,
-        isCustom: true,
-      };
-      setCatalog((prev) => [customModel, ...prev]);
-      setActiveModelId(customModel.id);
-      setCheckedModelIds((prev) => new Set(prev).add(customModel.id));
-      showToast(`已导入模型: ${file.name}`);
       e.target.value = '';
+      if (!file || !customModels) return;
+      try {
+        const { model, duplicate } = await customModels.importFile(file);
+        if (!duplicate) setCatalog((prev) => [model, ...prev]);
+        setActiveModelId(model.id);
+        setCheckedModelIds((prev) => new Set(prev).add(model.id));
+        showToast(duplicate
+          ? `${file.name} 已导入，已选中已有模型「${model.name}」`
+          : `已导入模型：${file.name}`);
+      } catch (err) {
+        if (!isCancelled(err)) setTaskError('导入模型失败。' + describeError(err));
+      }
     },
-    [showToast],
+    [customModels, showToast],
   );
 
   const handleDeleteSample = useCallback((id: string) => {
@@ -1308,6 +1296,7 @@ export default function App() {
                 <button
                   type="button"
                   className="btn-ghost-sm"
+                  disabled={!customModels}
                   onClick={() => fileInputRef.current?.click()}
                   title="导入本地 GLB / GLTF 模型"
                 >
@@ -1409,8 +1398,8 @@ export default function App() {
                         onChange={() => toggleCheckedModel(m.id)}
                       />
                     </label>
-                    <span className="catalog-item-name" title={m.name}>
-                      {m.name}
+                    <span className="catalog-item-name" title={m.isCustom ? `${m.name} · ${m.id}` : m.name}>
+                      {m.isCustom ? `${m.name} · ${m.id.slice(-8)}` : m.name}
                     </span>
                     <span
                       className={`config-tag ${
@@ -1808,8 +1797,8 @@ export default function App() {
                           </button>
                         </div>
                         <div className="gallery-card-foot">
-                          <span className="card-model-name">
-                            {s.isNegative ? '纯背景负样本' : `${clsId}: ${s.modelId}`}
+                          <span className="card-model-name" title={s.modelId}>
+                            {s.isNegative ? '纯背景负样本' : `${clsId}: ${s.modelId.startsWith('custom_') ? s.modelName : s.modelId}`}
                           </span>
                           <span className="card-dist mono">
                             {s.isNegative ? 'NEG' : `${s.pose.distanceKm.toFixed(1)} km`}
@@ -2677,7 +2666,7 @@ export default function App() {
                             }))
                           }
                         />
-                        <span>允许边缘部分截断 (默认关闭确保完整入画)</span>
+                        <span>允许边缘部分截断（默认关闭，跳过目标超出画面的帧）</span>
                       </label>
                     </div>
                   </details>

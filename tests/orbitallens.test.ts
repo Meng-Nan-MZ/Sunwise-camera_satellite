@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { CustomModelRegistry } from '../src/core/customModels.ts';
 import * as THREE from 'three';
 import {
   SeededRandom,
@@ -18,7 +20,7 @@ import {
   extractModelGeometry,
   projectTargetAnnotations,
 } from '../src/core/projection.ts';
-import { configureCalibratedCamera } from '../src/core/captureEngine.ts';
+import { buildCapturedPose, configureCalibratedCamera } from '../src/core/captureEngine.ts';
 import {
   LEFT_HANDED_CAMERA_COORD_INFO,
   LEFT_HANDED_WORLD_COORD_INFO,
@@ -44,6 +46,7 @@ import {
   buildZipBlobAsync,
   crc32,
   planDatasetSplit,
+  withConciseManifest,
 } from '../src/core/exporter.ts';
 import type { BoundingBox2D, CapturedSample, NoisePreset } from '../src/types.ts';
 
@@ -66,6 +69,7 @@ function makeMockSample(
     index,
     modelId,
     modelName,
+    isTruncated: false,
     resolution: 1024,
     colorMode: 'mono',
     backdropUsed: 'black',
@@ -129,12 +133,11 @@ function makeMockSample(
     })),
     pose: {
       opticsMode: 'physical_fixed',
-      quaternionXYZW: [0, 0, 0, 1],
+      quaternionXYZW: [1, 0, 0, 0],
       satQuatWXYZ,
       camQuatWXYZ,
       sixAngles: computeSixSphericalAngles(satQuatWXYZ, camQuatWXYZ),
       payloadMountMatrix: buildPayloadMountMatrix([0, 0, 0]),
-      eulerDeg: [0, 0, 0],
       translationCamM: [0, 0, 20000],
       distanceKm: 20,
       fovDeg: 0.337,
@@ -435,6 +438,110 @@ test('extractMaskPolygon traces concave solar-wing silhouette and bridges 1-px t
   assert.ok(polygonNorm.length >= 12);
 });
 
+function exportedText(files: ReturnType<typeof buildDatasetFiles>, path: string) {
+  const bytes = files.find((file) => file.path === path)?.bytes;
+  assert.ok(bytes instanceof Uint8Array, path);
+  return new TextDecoder().decode(bytes);
+}
+
+// Rasterize the exported contour at pixel centers, including any spill outside the target.
+function maskIoU(polygon: number[], rgba: Uint8Array, side: number, foreground: number) {
+  const xs = polygon.filter((_, i) => i % 2 === 0);
+  const ys = polygon.filter((_, i) => i % 2 === 1);
+  let intersection = 0;
+  let union = foreground;
+  for (let y = Math.floor(Math.min(...ys)); y < Math.max(...ys); y++) {
+    for (let x = Math.floor(Math.min(...xs)); x < Math.max(...xs); x++) {
+      let inside = false;
+      for (let i = 0, j = xs.length - 1; i < xs.length; j = i++) {
+        if ((ys[i] > y + 0.5) === (ys[j] > y + 0.5)) continue;
+        const crossing = xs[i] + (y + 0.5 - ys[i]) * (xs[j] - xs[i]) / (ys[j] - ys[i]);
+        if (x + 0.5 < crossing) inside = !inside;
+      }
+      if (!inside) continue;
+      if (rgba[(y * side + x) * 4 + 3]) intersection++;
+      else union++;
+    }
+  }
+  return intersection / union;
+}
+
+for (const { x, y, rows, area, iou } of [
+  { x: 501, y: 601, rows: ['##', '##'], area: 4, iou: 1 },
+  { x: 1021, y: 1022, rows: ['#..', '###'], area: 4, iou: 1 },
+  { x: 0, y: 0, rows: ['##.##'], area: 5, iou: 0.8 },
+  { x: 25, y: 30, rows: ['##', '..', '..', '..', '..', '##'], area: 4, iou: 1 },
+]) {
+  test(`1024px mask at (${x}, ${y}) keeps pixel edges and closes only the gap`, () => {
+    const sample = makeMockSample(1, 'tiny', 'Tiny');
+    const side = sample.resolution;
+    const rgba = new Uint8Array(side * side * 4);
+    rows.forEach((row, dy) => {
+      [...row].forEach((cell, dx) => {
+        if (cell === '#') rgba[((y + dy) * side + x + dx) * 4 + 3] = 255;
+      });
+    });
+    Object.assign(sample.bbox, { xmin: x, ymin: y, xmax: x + rows[0].length, ymax: y + rows.length });
+    const mask = extractMaskPolygon(rgba, side, side, sample.bbox);
+    assert.equal(mask.foregroundPixels, 4);
+    sample.segmentationNorm = mask.polygonNorm;
+    sample.foregroundRatio = mask.foregroundPixels / (side * side);
+    const files = buildDatasetFiles([sample], 0.8);
+    const [ann] = JSON.parse(exportedText(files, 'annotations/instances_train.json')).annotations;
+    assert.equal(maskIoU(ann.segmentation[0], rgba, side, 4), iou);
+    assert.equal(ann.area, area);
+  });
+}
+
+test('COCO area uses the pixel coordinates after segmentation rounding', () => {
+  const sample = makeMockSample(1, 'tiny', 'Tiny');
+  sample.segmentationNorm = [10, 10, 10, 13.004, 12.006, 10].map(v => v / sample.resolution);
+  const files = buildDatasetFiles([sample], 0.8);
+  const [ann] = JSON.parse(exportedText(files, 'annotations/instances_train.json')).annotations;
+  assert.deepEqual(ann.segmentation, [[10, 10, 10, 13, 12.01, 10]]);
+  assert.equal(ann.area, 3.015);
+});
+
+test('YOLO-Pose masks off-frame and invalid points without clipping pose JSON', () => {
+  const sample = makeMockSample(1, 'tiny', 'Tiny');
+  const points = sample.keypoints;
+  Object.assign(points[1], { u: -128, uNorm: -0.125, inFrame: false });
+  Object.assign(points[2], { v: 1152, vNorm: 1.125, inFrame: false });
+  points[3].inFrame = false;
+  points[4].uNorm = NaN;
+  points[5].vNorm = Infinity;
+  points[6].uNorm = 1.01;
+  points[7].depthM = -1;
+  Object.assign(points[8], { u: 0, v: 1024, uNorm: 0, vNorm: 1 });
+  const files = buildDatasetFiles([sample], 0.8);
+  const line = exportedText(files, 'labels_pose/train/tiny_00001.txt');
+  assert.equal(line.trim().split(' ').slice(5).join(' '),
+    '0.500000 0.468750 2 ' + '0 0 0 '.repeat(7) + '0.000000 1.000000 2');
+  const [pose] = JSON.parse(exportedText(files, 'annotations/poses_6dof.json'));
+  assert.equal(pose.keypoints_2d[1].u, -128);
+  assert.equal(pose.keypoints_2d[1].uNorm, -0.125);
+  assert.equal(pose.keypoints_2d[2].v, 1152);
+  assert.equal(pose.keypoints_2d[2].vNorm, 1.125);
+});
+
+test('full and concise exports retain the actual truncation flag', async () => {
+  for (const isTruncated of [false, true]) {
+    const sample = { ...makeMockSample(1, 'hubble', 'Hubble'), isTruncated };
+    const full = buildDatasetFiles([sample]);
+    const concise = await withConciseManifest([sample], buildConciseDatasetFiles([sample]));
+    const pose = JSON.parse(exportedText(full, 'poses/train/hubble_00001.json'));
+    const compactPose = JSON.parse(exportedText(concise, 'poses/000000.json'));
+    const [pose6d] = JSON.parse(exportedText(full, 'annotations/poses_6dof.json'));
+    const coco = JSON.parse(exportedText(full, 'annotations/instances_train.json'));
+    const manifest = JSON.parse(exportedText(concise, 'sample_manifest.json'));
+    assert.equal(pose.TargetMeta.IsTruncated, isTruncated);
+    assert.equal(compactPose.TargetMeta.IsTruncated, isTruncated);
+    assert.equal(pose6d.is_truncated, isTruncated);
+    assert.equal(coco.annotations[0].is_truncated, isTruncated);
+    assert.equal(manifest.samples[0].is_truncated, isTruncated);
+  }
+});
+
 test('Dual camera optics (auto_fit vs physical_fixed) and solar phase geometry', () => {
   const smallSat = new THREE.Group();
   smallSat.add(new THREE.Mesh(new THREE.SphereGeometry(1.2, 8, 8)));
@@ -613,6 +720,180 @@ test('OpenCV / SPEED+ 6-DoF camera-frame pose reprojects 3D keypoints to < 0.01 
   }
 });
 
+test('pose schema v2 separates left-handed Location from OpenCV and keeps the multitask aliases', () => {
+  const sample = makeMockSample(1, 'sat', 'Satellite');
+  sample.pose.translationCamM = [2, -3, 20000];
+  const files = buildDatasetFiles([sample]);
+  const frame = JSON.parse(exportedText(files, 'poses/train/sat_00001.json'));
+  const [row] = JSON.parse(exportedText(files, 'annotations/poses_6dof.json'));
+  assert.equal(JSON.parse(exportedText(files, 'dataset_summary.json')).pose_schema_version, 2);
+  assert.equal(frame.pose_valid, true);
+  for (const record of [frame, row]) {
+    assert.deepEqual(record.Location.TranslationCamM, [3, -2, 20000]);
+    assert.equal(record.schema_version, 2);
+    const { Location, OpenCV } = record.PoseConventions;
+    assert.deepEqual(Location.camera_axes, ['up', 'left', 'forward']);
+    assert.equal(Location.quaternion_order, 'WXYZ');
+    assert.equal(Location.SatQuat, 'body_lh -> world_lh');
+    assert.equal(Location.CamQuat, 'camera_lh -> world_lh');
+    assert.deepEqual(OpenCV.camera_axes, ['right', 'down', 'forward']);
+    assert.equal(OpenCV.quaternion_order, 'XYZW');
+    assert.equal(OpenCV.rotation, 'model -> camera_opencv');
+    assert.deepEqual(record.OpenCV.translation_m, [2, -3, 20000]);
+  }
+  assert.deepEqual(row.OpenCV, frame.OpenCV);
+  assert.deepEqual(row.q_xyzw, frame.OpenCV.q_xyzw);
+  assert.deepEqual(row.euler_xyz_deg, frame.OpenCV.euler_xyz_deg);
+  assert.deepEqual(row.r_Vo2To_vbs_true_m, frame.OpenCV.translation_m);
+  assert.deepEqual(row.camera_intrinsics_K, frame.CameraOptics.IntrinsicsK);
+  assert.deepEqual(row.OpenCV.camera_intrinsics_K, row.camera_intrinsics_K);
+  assert.equal(row.PoseConventions.aliases.r_Vo2To_vbs_true_m, 'OpenCV.translation_m');
+});
+
+test('exported intrinsic XYZ angles reconstruct the OpenCV quaternion even near gimbal lock', () => {
+  const sample = makeMockSample(1, 'sat', 'Satellite');
+  for (const y of [32, 89.99, -90]) {
+    const expected = new THREE.Quaternion().setFromEuler(
+      new THREE.Euler(0.62, THREE.MathUtils.degToRad(y), -0.41, 'XYZ'),
+    );
+    sample.pose.quaternionXYZW = expected.toArray();
+    const [row] = JSON.parse(exportedText(buildDatasetFiles([sample]), 'annotations/poses_6dof.json'));
+    const [rx, ry, rz] = row.euler_xyz_deg.map(THREE.MathUtils.degToRad);
+    const actual = new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, rz, 'XYZ'));
+    assert.deepEqual(row.q_xyzw, expected.toArray());
+    assert.ok(1 - Math.abs(expected.dot(actual)) < 1e-12, 'Inconsistent rotation at Y=' + y);
+  }
+});
+
+for (const [shiftX, shiftY] of [[0, 0], [0.72, -0.64]]) {
+  test(`exported poses reproject all 9 model keypoints within 0.01 px at shift (${shiftX}, ${shiftY})`, (t) => {
+    // With this small target and long lens, rounding translation to 0.1 mm loses > 0.07 px.
+    const target = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.16, 0.14));
+    const geometry = extractModelGeometry(target);
+    target.rotation.set(0.62, -0.95, 0.41);
+    const camera = new THREE.PerspectiveCamera();
+    const fovDeg = configureCalibratedCamera(camera, geometry, target.quaternion, 0.25, 2, shiftX, shiftY, 1, {
+      opticsMode: 'physical_fixed', focalLengthMm: 5000, sensorSizeMm: 1,
+    });
+    const projected = projectTargetAnnotations(geometry, target, camera, 1024, 1024);
+    assert.ok(projected.bbox && projected.obb && !projected.isTruncated);
+    const sample = makeMockSample(1, 'sat', 'Satellite');
+    sample.keypoints = projected.keypoints;
+    sample.bbox = projected.bbox;
+    sample.obb = projected.obb;
+    sample.pose = buildCapturedPose(projected, fovDeg, {
+      opticsMode: 'physical_fixed', distanceKm: 2, resolution: sample.resolution,
+      sunAzimuthDeg: 135, sunElevationDeg: 20, sunIntensity: 3.2,
+    });
+
+    const frame = JSON.parse(exportedText(buildConciseDatasetFiles([sample]), 'poses/000000.json'));
+    const files = buildDatasetFiles([sample]);
+    assert.deepEqual(JSON.parse(exportedText(files, 'poses/train/sat_00001.json')), frame);
+    const [row] = JSON.parse(exportedText(files, 'annotations/poses_6dof.json'));
+    const [coco] = JSON.parse(exportedText(files, 'annotations/instances_train.json')).annotations;
+    const { SatQuat, CamQuat, TranslationCamM } = frame.Location;
+    const bodyToWorld = new THREE.Quaternion(SatQuat.X, SatQuat.Y, SatQuat.Z, SatQuat.W).normalize();
+    const worldToCamera = new THREE.Quaternion(CamQuat.X, CamQuat.Y, CamQuat.Z, CamQuat.W).normalize().invert();
+    const bodyToCV = new THREE.Quaternion(...row.q_xyzw);
+    const translation = new THREE.Vector3(...row.r_Vo2To_vbs_true_m);
+    const [rx, ry, rz] = frame.OpenCV.euler_xyz_deg.map(THREE.MathUtils.degToRad);
+    const frameRotation = new THREE.Euler(rx, ry, rz, 'XYZ');
+    const frameTranslation = new THREE.Vector3(...frame.OpenCV.translation_m);
+    const K = frame.OpenCV.camera_intrinsics_K;
+    assert.deepEqual(K, row.camera_intrinsics_K);
+    assert.deepEqual(frame.OpenCV.q_xyzw, row.q_xyzw);
+    let maxError = 0;
+    assert.equal(geometry.keypoints3D.length, 9);
+    for (const [i, { name, point }] of geometry.keypoints3D.entries()) {
+      const { u, v, inFrame } = row.keypoints_2d[i];
+      assert.deepEqual(coco.keypoints.slice(3 * i, 3 * i + 3), [u, v, 2]);
+      assert.ok(inFrame);
+      // Independently follow the declared left-handed axes and camera-to-world direction.
+      const lh = new THREE.Vector3(point.x, point.z, point.y)
+        .applyQuaternion(bodyToWorld).applyQuaternion(worldToCamera).add(new THREE.Vector3(...TranslationCamM));
+      const cv = point.clone().applyQuaternion(bodyToCV).add(translation);
+      const fromEuler = point.clone().applyEuler(frameRotation).add(frameTranslation);
+      for (const p of [cv, fromEuler, new THREE.Vector3(-lh.y, -lh.x, lh.z)]) {
+        const error = Math.hypot(K[0][0] * p.x / p.z + K[0][2] - u, K[1][1] * p.y / p.z + K[1][2] - v);
+        assert.ok(error < 0.01, `${name} reprojection error ${error} px`);
+        maxError = Math.max(maxError, error);
+      }
+    }
+    t.diagnostic(`Max reprojection error ${maxError.toFixed(6)} px`);
+  });
+}
+
+test('Chinese filenames keep their display names and use the full SHA-256 of the model bytes', async (t) => {
+  const registry = new CustomModelRegistry([]);
+  t.after(() => registry.dispose());
+  const bytes = Uint8Array.of(0, 255, 128, 1);
+  const a = await registry.importFile(new File([bytes], '通信卫星.glb'));
+  const b = await registry.importFile(new File(['other'], '遥感卫星.glb'));
+  assert.equal(a.model.id, 'custom_' + createHash('sha256').update(bytes).digest('hex'));
+  assert.notEqual(a.model.id, b.model.id);
+  assert.equal(a.model.name, '通信卫星');
+  assert.equal(b.model.name, '遥感卫星');
+});
+
+test('Same filename with different bytes yields separate counts and classes in both layouts', async (t) => {
+  const registry = new CustomModelRegistry([]);
+  t.after(() => registry.dispose());
+  const { model: a } = await registry.importFile(new File(['A'], '卫星.gltf'));
+  const { model: b } = await registry.importFile(new File(['B'], '卫星.gltf'));
+  const samples = [a, b, a].map((m, i) => makeMockSample(i, m.id, m.name));
+  const plan = planDatasetSplit(samples, 0.8);
+  assert.equal(plan.classes.length, 2);
+  assert.equal(plan.sampleCountByModel.get(a.id), 2);
+  assert.equal(plan.sampleCountByModel.get(b.id), 1);
+  assert.notEqual(plan.classIndexByModelId.get(a.id), plan.classIndexByModelId.get(b.id));
+  for (const files of [buildConciseDatasetFiles(samples), buildDatasetFiles(samples)]) {
+    const read = (path: string) => new TextDecoder().decode(files.find(f => f.path === path)!.bytes as Uint8Array);
+    assert.deepEqual(read('classes.txt').trim().split('\n'), [a.id, b.id].sort());
+    for (const model of [a, b]) {
+      const index = plan.classIndexByModelId.get(model.id);
+      assert.ok(read('data.yaml').includes(`${index}: ${model.id} # 卫星`));
+    }
+    for (const sample of samples) {
+      const image = files.find(f => f.path.startsWith('images/') && f.bytes === sample.cleanBlob)!;
+      const label = read(image.path.replace(/^images\//, 'labels/').replace(/\.png$/, '.txt'));
+      assert.equal(label.split(' ')[0], String(plan.classIndexByModelId.get(sample.modelId)));
+    }
+  }
+});
+
+test('Repeated imports reuse the first model even after renaming or concurrent selection', async (t) => {
+  const registry = new CustomModelRegistry([]);
+  t.after(() => registry.dispose());
+  const results = await Promise.all([1, 2].map(() => registry.importFile(new File(['A'], '通信卫星.glb'))));
+  assert.equal(results.filter(r => r.duplicate).length, 1);
+  const renamed = await registry.importFile(new File(['A'], '副本.glb'));
+  assert.equal(renamed.duplicate, true);
+  assert.equal(renamed.model.name, '通信卫星');
+  assert.equal(renamed.model, results[0].model);
+  assert.equal(renamed.model, results[1].model);
+  const plan = planDatasetSplit([...results, renamed].map(({ model }, i) =>
+    makeMockSample(i, model.id, model.name)), 0.8);
+  assert.equal(plan.classes.length, 1);
+  assert.equal(plan.sampleCountByModel.get(renamed.model.id), 3);
+});
+
+test('A forced SHA-256 collision with equal byte lengths rejects the second file and preserves the first', async (t) => {
+  const registry = new CustomModelRegistry([]);
+  t.after(() => registry.dispose());
+  t.mock.method(crypto.subtle, 'digest', async () => new ArrayBuffer(32));
+  const first = await registry.importFile(new File(['AA'], '卫星.glb'));
+  await assert.rejects(registry.importFile(new File(['AB'], '卫星.glb')), /ID 冲突/);
+  const retry = await registry.importFile(new File(['AA'], '卫星.glb'));
+  assert.equal(retry.model, first.model);
+});
+
+test('A custom ID reserved by a catalog model is rejected', async (t) => {
+  const id = 'custom_' + createHash('sha256').update('A').digest('hex');
+  const registry = new CustomModelRegistry([{ id }]);
+  t.after(() => registry.dispose());
+  await assert.rejects(registry.importFile(new File(['A'], '卫星.glb')), /ID 冲突/);
+});
+
 test('Gallery and both layouts agree on class splits, regardless of order or repeated batches', () => {
   const samples = Array.from({ length: 10 }, (_, i) => ({
     ...makeMockSample(i, 'hubble', 'Hubble'),
@@ -693,6 +974,8 @@ test('Hard-negative background samples emit empty YOLO .txt labels, 0 COCO annot
   assert.equal(negDet.bytes.length, 0);
 
   const conciseFiles = buildConciseDatasetFiles([posSample, negSample]);
+  const negativePose = JSON.parse(exportedText(conciseFiles, 'poses/000001.json'));
+  assert.equal(negativePose.pose_valid, false, 'Background-only poses are placeholders');
   const conciseNegLbl = conciseFiles.find((f) => f.path === 'labels/000001.txt');
   assert.ok(conciseNegLbl);
   assert.equal(conciseNegLbl.bytes.length, 0);

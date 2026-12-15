@@ -1,10 +1,6 @@
 import type { CapturedSample, NoisePreset } from '../types.ts';
 export { withConciseManifest, verifyIncrementalTarget } from './noiseManifest.ts';
-import {
-  LEFT_HANDED_CAMERA_COORD_INFO,
-  LEFT_HANDED_WORLD_COORD_INFO,
-  buildPoseJsonRecord,
-} from './poseTruth.ts';
+import { buildPoseJsonRecord, MULTITASK_POSE_CONVENTIONS, POSE_SCHEMA_VERSION } from './poseTruth.ts';
 import { utf8, type FileData, type VirtualFileEntry } from './zip.ts';
 
 export {
@@ -19,6 +15,7 @@ export {
 export interface DatasetSplitPlan {
   classes: { id: number; modelId: string; name: string }[];
   classIndexByModelId: Map<string, number>;
+  sampleCountByModel: Map<string, number>;
   trainSamples: CapturedSample[];
   valSamples: CapturedSample[];
 }
@@ -31,10 +28,11 @@ export function planDatasetSplit(
 ): DatasetSplitPlan {
   const ratio = Number.isFinite(trainSplitRatio) ? Math.max(0.5, Math.min(0.95, trainSplitRatio)) : 0.8;
   const byModel = new Map<string, CapturedSample[]>();
-  const modelNames = new Map<string, string>();
+  const sampleCountByModel = new Map<string, number>();
   const negativeSamples: CapturedSample[] = [];
 
   for (const sample of samples) {
+    sampleCountByModel.set(sample.modelId, (sampleCountByModel.get(sample.modelId) ?? 0) + 1);
     if (sample.isNegative) {
       negativeSamples.push(sample);
       continue;
@@ -45,14 +43,13 @@ export function planDatasetSplit(
       byModel.set(sample.modelId, list);
     }
     list.push(sample);
-    modelNames.set(sample.modelId, sample.modelName);
   }
 
   const sortedModelIds = [...byModel.keys()].sort();
   const classes = sortedModelIds.map((modelId, id) => ({
     id,
     modelId,
-    name: modelNames.get(modelId) ?? modelId,
+    name: byModel.get(modelId)![0].modelName ?? modelId,
   }));
   const classIndexByModelId = new Map(classes.map((c) => [c.modelId, c.id]));
 
@@ -81,7 +78,7 @@ export function planDatasetSplit(
   for (const modelId of sortedModelIds) splitGroup(byModel.get(modelId)!);
   if (negativeSamples.length) splitGroup(negativeSamples);
 
-  return { classes, classIndexByModelId, trainSamples, valSamples };
+  return { classes, classIndexByModelId, sampleCountByModel, trainSamples, valSamples };
 }
 
 // Explicit lists also exclude stale files left in a previously used export directory.
@@ -100,6 +97,30 @@ function splitConfig(plan: DatasetSplitPlan): string[] {
     'val: val.txt',
     ...(plan.valSamples.length ? [] : ['# 验证集为空。请补充不同样本并重新导出后再训练。']),
   ];
+}
+
+export function serializeYoloPoseKeypoints({
+  keypoints, resolution,
+}: Pick<CapturedSample, 'keypoints' | 'resolution'>): string {
+  return keypoints.map(({ inFrame, u, v, uNorm, vNorm, depthM }) => {
+    if (
+      !inFrame || !Number.isFinite(depthM) || depthM <= 0 ||
+      !Number.isFinite(u) || u < 0 || u > resolution ||
+      !Number.isFinite(v) || v < 0 || v > resolution ||
+      !Number.isFinite(uNorm) || uNorm < 0 || uNorm > 1 ||
+      !Number.isFinite(vNorm) || vNorm < 0 || vNorm > 1
+    ) return '0 0 0';
+    return `${uNorm.toFixed(6)} ${vNorm.toFixed(6)} 2`;
+  }).join(' ');
+}
+
+function cocoPolygonArea(coords: number[]): number {
+  let twiceArea = 0;
+  for (let i = 0, j = coords.length - 2; i < coords.length; j = i, i += 2) {
+    twiceArea += coords[j] * coords[i + 1] - coords[i] * coords[j + 1];
+  }
+  // Vertices are rounded to hundredths of a pixel, so half-products need five decimals.
+  return Number((Math.abs(twiceArea) / 2).toFixed(5));
 }
 
 function buildCocoAnnotations(
@@ -143,19 +164,15 @@ function buildCocoAnnotations(
       );
     }
 
-    const exactArea =
-      s.foregroundRatio > 0
-        ? Number((s.foregroundRatio * s.resolution * s.resolution).toFixed(2))
-        : Number((w * h).toFixed(2));
-
     annotations.push({
       id: annId++,
       image_id: idx + 1,
       category_id: (classIndexByModelId.get(s.modelId) ?? 0) + 1,
       bbox: [s.bbox.xmin, s.bbox.ymin, w, h],
+      is_truncated: s.isTruncated,
       obb_corners: s.obb.corners,
       segmentation: segPx.length >= 6 ? [segPx] : [],
-      area: exactArea,
+      area: segPx.length >= 6 ? cocoPolygonArea(segPx) : Number((w * h).toFixed(2)),
       iscrowd: 0,
       num_keypoints: numKeypoints,
       keypoints: keypointsFlat,
@@ -457,20 +474,10 @@ export function buildDatasetFiles(
         files.push({ path: `masks/${split}/${stem}.png`, bytes: sample.maskBlob });
       }
 
+      const poseRecord = buildPoseJsonRecord(sample.pose, sample);
       files.push({
         path: `poses/${split}/${stem}.json`,
-        bytes: utf8(
-          JSON.stringify(
-            buildPoseJsonRecord(sample.pose, {
-              modelId: sample.modelId,
-              modelName: sample.modelName,
-              resolution: sample.resolution,
-              isNegative: sample.isNegative,
-            }),
-            null,
-            2,
-          ) + '\n',
-        ),
+        bytes: utf8(JSON.stringify(poseRecord, null, 2) + '\n'),
       });
 
       if (sample.isNegative) {
@@ -505,20 +512,17 @@ export function buildDatasetFiles(
       });
 
       // 4. YOLO-Pose 9-keypoint: class_id cx cy w h (kp_x kp_y vis) * 9
-      const kpTokens = sample.keypoints
-        .map((kp) => {
-          const uClamped = Math.max(0, Math.min(1, kp.uNorm)).toFixed(6);
-          const vClamped = Math.max(0, Math.min(1, kp.vNorm)).toFixed(6);
-          const vis = kp.inFrame ? 2 : 1;
-          return `${uClamped} ${vClamped} ${vis}`;
-        })
-        .join(' ');
+      const kpTokens = serializeYoloPoseKeypoints(sample);
       files.push({
         path: `labels_pose/${split}/${stem}.txt`,
         bytes: utf8(`${yoloDetLine.trim()} ${kpTokens}\n`),
       });
 
+      const { Location, OpenCV } = poseRecord;
       poses6DoF.push({
+        schema_version: poseRecord.schema_version,
+        pose_valid: poseRecord.pose_valid,
+        PoseConventions: MULTITASK_POSE_CONVENTIONS,
         filename: imgPath,
         split,
         class_id: classId,
@@ -528,23 +532,23 @@ export function buildDatasetFiles(
         color_mode: sample.colorMode,
         backdrop: sample.backdropUsed,
         optics_mode: sample.pose.opticsMode,
-        CoordinateInfo: LEFT_HANDED_WORLD_COORD_INFO,
-        CameraCoordInfo: LEFT_HANDED_CAMERA_COORD_INFO,
-        Location: {
-          SatQuat: sample.pose.satQuatWXYZ,
-          CamQuat: sample.pose.camQuatWXYZ,
-        },
+        CoordinateInfo: poseRecord.CoordinateInfo,
+        CameraCoordInfo: poseRecord.CameraCoordInfo,
+        Location,
+        OpenCV,
         six_spherical_angles: sample.pose.sixAngles,
-        q_xyzw: sample.pose.quaternionXYZW,
-        euler_xyz_deg: sample.pose.eulerDeg,
-        r_Vo2To_vbs_true_m: sample.pose.translationCamM,
-        distance_km: sample.pose.distanceKm,
-        camera_intrinsics_K: sample.pose.cameraIntrinsicsK,
+        // Preserve the flat SPEED+ fields for existing consumers of the array.
+        q_xyzw: OpenCV.q_xyzw,
+        euler_xyz_deg: OpenCV.euler_xyz_deg,
+        r_Vo2To_vbs_true_m: OpenCV.translation_m,
+        distance_km: Location.DistanceKm,
+        camera_intrinsics_K: OpenCV.camera_intrinsics_K,
         fov_deg: sample.pose.fovDeg,
         sun_azimuth_deg: sample.pose.sunAzimuthDeg,
         sun_elevation_deg: sample.pose.sunElevationDeg,
         solar_phase_deg: sample.pose.solarPhaseDeg,
         foreground_ratio: sample.foregroundRatio,
+        is_truncated: sample.isTruncated,
         bbox_xyxy_px: [
           sample.bbox.xmin,
           sample.bbox.ymin,
@@ -604,6 +608,7 @@ export function buildDatasetFiles(
 
   const summary = {
     generator: 'OrbitalLens Studio v1.0.2',
+    pose_schema_version: POSE_SCHEMA_VERSION,
     exported_at: new Date().toISOString(),
     total_samples: samples.length,
     train_samples: plan.trainSamples.length,
@@ -649,7 +654,9 @@ export function buildDatasetFiles(
     '```',
     '',
     '## 6-DoF 航天器位姿真值 (SPEED+ 兼容格式)',
-    '详见 `annotations/poses_6dof.json`，包含相机内参矩阵 `K`、太阳相位角 `solar_phase_deg`、四元数 `q_xyzw` 与相机系三维位置 `r_Vo2To_vbs_true_m`。',
+    '位姿格式 v2 的每条记录都在 `PoseConventions` 中声明坐标系。`Location` 使用左手系，`TranslationCamM` 按相机的上、左、前排列。旧版该字段按右、下、前排列。',
+    '重投影请使用 `OpenCV` 中的 `q_xyzw`、`translation_m` 和 `camera_intrinsics_K`。旋转从模型局部系到相机系（右、下、前），`euler_xyz_deg` 按内禀 XYZ 表示同一旋转。',
+    '`annotations/poses_6dof.json` 仍为数组，顶层 `r_Vo2To_vbs_true_m` 等于 `OpenCV.translation_m`。旧版 `euler_xyz_deg` 表示世界系姿态。',
     '',
   ].join('\n');
   files.push({ path: 'README_TRAIN.md', bytes: utf8(quickstartMd) });
@@ -673,7 +680,7 @@ export interface ConciseExportOptions {
  * - `images/000000.png`        — Clean lossless images (`cleanBytes`)
  * - `images_noisy/000000.png`  — Present ONLY when noise is enabled (`noisePreset !== 'none'`); omitted completely when noise is off
  * - `labels/000000.txt`        — 1-to-1 YOLO bounding box (`class_id cx cy w h`)
- * - `poses/000000.json`        — 1-to-1 Left-Handed `Location.{SatQuat,CamQuat}` + Phase 1 6 spherical angles
+ * - `poses/000000.json`        — left-handed Location, OpenCV pose and 6 spherical angles
  * - `classes.txt`, `data.yaml`, and optional `masks/000000.png`
  */
 export function buildConciseDatasetFiles(
@@ -767,13 +774,8 @@ export function buildConciseDatasetFiles(
       files.push({ path: `labels/${stem}.txt`, bytes: utf8(yoloLine) });
     }
 
-    // 6. 1-to-1 Left-Handed Pose JSON (`poses/000000.json`)
-    const poseRecord = buildPoseJsonRecord(sample.pose, {
-      modelId: sample.modelId,
-      modelName: sample.modelName,
-      resolution: sample.resolution,
-      isNegative: sample.isNegative,
-    });
+    // 6. One pose record per frame, shared with the multitask layout.
+    const poseRecord = buildPoseJsonRecord(sample.pose, sample);
     files.push({
       path: `poses/${stem}.json`,
       bytes: utf8(JSON.stringify(poseRecord, null, 2) + '\n'),

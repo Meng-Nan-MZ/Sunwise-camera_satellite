@@ -146,10 +146,13 @@ export interface Keypoint2D {
 
 export interface Pose6DoF {
   opticsMode: OpticsMode;
+  /** Hamilton XYZW rotation from the Three.js model root to the OpenCV observation camera. */
   quaternionXYZW: [number, number, number, number];
-  /** Left-handed world-frame target body quaternion {W, X, Y, Z} (W first, Phase 2 spec) */
+  /** Model origin in the OpenCV camera frame, in metres (+X right, +Y down, +Z forward). */
+  translationCamM: [number, number, number];
+  /** Left-handed target body to left-handed world, Hamilton WXYZ. */
   satQuatWXYZ: QuatWXYZ;
-  /** Left-handed world-frame observation camera quaternion {W, X, Y, Z} (W first, Phase 2 spec) */
+  /** Left-handed observation camera to left-handed world, Hamilton WXYZ. */
   camQuatWXYZ: QuatWXYZ;
   /** Phase 1 ONNX 6 spherical attitude angles (alpha_x,y,z in [0, 2pi), beta_x,y,z in [0, pi]) */
   sixAngles: SixSphericalAngles;
@@ -160,8 +163,6 @@ export interface Pose6DoF {
     [number, number, number, number],
     [number, number, number, number],
   ];
-  eulerDeg: [number, number, number];
-  translationCamM: [number, number, number];
   distanceKm: number;
   fovDeg: number;
   cameraIntrinsicsK: [
@@ -185,6 +186,8 @@ export interface CapturedSample {
   modelName: string;
   /** True for background-only hard-negative samples (empty YOLO .txt label, 0 COCO annotations) */
   isNegative?: boolean;
+  /** True when the projected mesh extends beyond the sensor boundary. */
+  isTruncated: boolean;
   resolution: ResolutionOption;
   colorMode: SensorColorMode;
   backdropUsed: ConcreteBackdrop;

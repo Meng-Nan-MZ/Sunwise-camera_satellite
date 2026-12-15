@@ -19,12 +19,72 @@ export const LEFT_HANDED_WORLD_COORD_INFO =
 /**
  * Phase 2 Left-Handed Observation Camera Coordinate System descriptor (exact specification).
  * - Origin: camera optical center
- * - +Z: optical axis pointing toward target
+ * - +Z: forward along the optical axis (can miss the target origin when panned)
  * - +X: image up
  * - +Y: image left
  */
 export const LEFT_HANDED_CAMERA_COORD_INFO =
   'left-handed coordinates; Z:optical axis, X:UP, Y:left';
+
+export const POSE_SCHEMA_VERSION = 2;
+
+// The two legacy descriptor strings above apply only to Location. Each rotation
+// acts on column vectors, mapping coordinates from the first frame to the second.
+const POSE_CONVENTIONS = {
+  Location: {
+    handedness: 'left',
+    descriptors: ['CoordinateInfo', 'CameraCoordInfo'],
+    world_origin: 'target model root',
+    world_axes: ['right', 'toward default front camera', 'up'],
+    body_axes: ['+X_model', '+Z_model', '+Y_model'],
+    camera_origin: 'observation camera optical center',
+    camera_axes: ['up', 'left', 'forward'],
+    quaternion: 'Hamilton, column vectors',
+    quaternion_order: 'WXYZ',
+    SatQuat: 'body_lh -> world_lh',
+    CamQuat: 'camera_lh -> world_lh',
+    TranslationCamM: 'model origin in camera_lh (m) = [-Y_opencv, -X_opencv, Z_opencv]',
+    DistanceKm: 'camera center to model origin (km)',
+  },
+  OpenCV: {
+    handedness: 'right',
+    model: 'Three.js model root (m), +X right, +Y up, +Z toward default front camera at zero attitude',
+    camera_origin: 'observation camera optical center',
+    camera_axes: ['right', 'down', 'forward'],
+    rotation: 'model -> camera_opencv',
+    q_xyzw: 'Hamilton, column vectors',
+    quaternion_order: 'XYZW',
+    euler_xyz_deg: 'intrinsic XYZ in degrees, R = Rx(x) Ry(y) Rz(z)',
+    translation_m: 'model origin in camera_opencv (m)',
+    camera_intrinsics_K: 'row-major pinhole K in pixels, origin top left, u right, v down',
+    projection: '[u, v, 1]^T ~ K (R(q_xyzw) P_model + translation_m)',
+  },
+  SixSphericalAngles: 'body_lh X,Y,Z axes in image frame (right, up, toward camera). ' +
+    'Alpha = atan2(y,x) mod 2pi, Beta = acos(z). Rad/deg by suffix, Vector6Rad = [Alpha..., Beta...]',
+  PayloadCameraMountMatrix: 'payload local -> model, right-handed Three.js axes, ' +
+    'row-major 4x4, column vectors, intrinsic XYZ, translation in metres',
+  'CameraOptics.IntrinsicsK': 'OpenCV.camera_intrinsics_K',
+  'CameraOptics.FovDeg': 'vertical field of view in degrees',
+  'CameraOptics.SolarPhaseDeg': 'angle at target between camera and sun in degrees',
+} as const;
+
+export const MULTITASK_POSE_CONVENTIONS = {
+  Location: POSE_CONVENTIONS.Location,
+  OpenCV: POSE_CONVENTIONS.OpenCV,
+  six_spherical_angles: POSE_CONVENTIONS.SixSphericalAngles,
+  fov_deg: POSE_CONVENTIONS['CameraOptics.FovDeg'],
+  solar_phase_deg: POSE_CONVENTIONS['CameraOptics.SolarPhaseDeg'],
+  sun_azimuth_deg: 'Three.js world, from +Z toward +X',
+  sun_elevation_deg: 'Three.js world, from the XZ plane toward +Y',
+  keypoints_2d: 'u right, v down from top left (px), depthM = camera_opencv Z (m)',
+  aliases: {
+    q_xyzw: 'OpenCV.q_xyzw',
+    euler_xyz_deg: 'OpenCV.euler_xyz_deg',
+    r_Vo2To_vbs_true_m: 'OpenCV.translation_m',
+    camera_intrinsics_K: 'OpenCV.camera_intrinsics_K',
+    distance_km: 'Location.DistanceKm',
+  },
+} as const;
 
 const TWO_PI = Math.PI * 2;
 
@@ -46,11 +106,11 @@ const BASIS_SWAP_P = new THREE.Matrix3().set(
 );
 
 /**
- * Maps Three.js camera local axes (+X_ct right, +Y_ct up, -Z_ct optical axis) to
- * Phase 2 left-handed camera axes (+X_cam = +Y_ct up, +Y_cam = -X_ct left, +Z_cam = -Z_ct optical axis):
+ * Columns are the left-handed camera axes expressed in Three.js camera coordinates:
+ * +X_cam = +Y_ct up, +Y_cam = -X_ct left, +Z_cam = -Z_ct forward.
  *   C_cam = [[0, -1, 0], [1, 0, 0], [0, 0, -1]], det(C_cam) = -1.
  */
-const CAM_LOCAL_TO_LH = new THREE.Matrix3().set(
+const LH_CAMERA_TO_THREE = new THREE.Matrix3().set(
   0, -1, 0,
   1,  0, 0,
   0,  0, -1,
@@ -139,7 +199,7 @@ export function computeLeftHandedCamQuat(cameraWorldQuat: THREE.Quaternion, digi
   // R_cam_LH = P * R_cam_three * C_cam (det = (-1)*(+1)*(-1) = +1)
   const rCamLh = new THREE.Matrix3()
     .multiplyMatrices(BASIS_SWAP_P, rCamThree)
-    .multiply(CAM_LOCAL_TO_LH);
+    .multiply(LH_CAMERA_TO_THREE);
   return matrix3ToQuatWXYZ(rCamLh, digits);
 }
 
@@ -301,15 +361,28 @@ export function buildPoseJsonRecord(pose: Pose6DoF, extraMeta?: {
   modelName?: string;
   resolution?: number;
   isNegative?: boolean;
+  isTruncated?: boolean;
 }) {
+  const q = pose.quaternionXYZW;
+  const t = pose.translationCamM;
   return {
+    schema_version: POSE_SCHEMA_VERSION,
+    // Background frames keep the same shape for existing readers but have no target pose.
+    pose_valid: Boolean(q && t && !extraMeta?.isNegative),
+    PoseConventions: POSE_CONVENTIONS,
     CoordinateInfo: LEFT_HANDED_WORLD_COORD_INFO,
     CameraCoordInfo: LEFT_HANDED_CAMERA_COORD_INFO,
     Location: {
       SatQuat: pose.satQuatWXYZ,
       CamQuat: pose.camQuatWXYZ,
       DistanceKm: pose.distanceKm,
-      TranslationCamM: pose.translationCamM,
+      TranslationCamM: t && [-t[1], -t[0], t[2]],
+    },
+    OpenCV: {
+      q_xyzw: q,
+      euler_xyz_deg: q && quaternionToEulerXYZDeg(new THREE.Quaternion(...q)),
+      translation_m: t,
+      camera_intrinsics_K: pose.cameraIntrinsicsK,
     },
     SixSphericalAngles: {
       AlphaRad: pose.sixAngles.alphaRad,
@@ -332,6 +405,7 @@ export function buildPoseJsonRecord(pose: Pose6DoF, extraMeta?: {
             ModelName: extraMeta.modelName ?? '',
             Resolution: extraMeta.resolution ?? 1024,
             IsNegative: Boolean(extraMeta.isNegative),
+            IsTruncated: Boolean(extraMeta.isTruncated),
           },
         }
       : {}),
@@ -352,9 +426,9 @@ function trajectoryPhase(s: number, c: number, referenceDeg: number): [number, n
   return [angleDeg + 360 * turns, turns % 2 === 0 ? magnitude : -magnitude];
 }
 
-function trajectoryEulerXYZ(
+function quaternionToEulerXYZDeg(
   q: THREE.Quaternion,
-  reference: TrajectoryWaypoint['eulerDeg'],
+  reference: TrajectoryWaypoint['eulerDeg'] = [0, 0, 0],
 ): TrajectoryWaypoint['eulerDeg'] {
   const [rx, ry, rz] = reference;
   const [sum, plus] = trajectoryPhase(q.x + q.z, q.w + q.y, rx + rz);
@@ -460,7 +534,7 @@ export function interpolateTrajectoryWaypoints(
   const endpoint = u === 0 ? wpA : u === 1 ? wpB : undefined;
   const eulerInterp: TrajectoryWaypoint['eulerDeg'] = endpoint
     ? [...endpoint.eulerDeg]
-    : trajectoryEulerXYZ(qInterp, [
+    : quaternionToEulerXYZDeg(qInterp, [
         wpA.eulerDeg[0] + dx * u,
         wpA.eulerDeg[1] + dy * u,
         wpA.eulerDeg[2] + dz * u,

@@ -393,205 +393,112 @@ function simplifyRDP(points: Pt2D[], epsilon: number): Pt2D[] {
 }
 
 /**
- * Extracts a clean, closed, normalized polygon contour [x1, y1, ..., xn, yn] from a RGBA buffer's alpha channel
- * for Ultralytics YOLO-Seg (`yolo11n-seg.pt`) and MS-COCO instance segmentation.
- * Uses 1-cell bridged Moore-Neighbor boundary tracing with Scanline Envelope fallback & RDP simplification.
+ * Trace pixel edges clockwise, keeping the foreground on the right. At a diagonal
+ * contact, turn left to include both pixels of an 8-connected silhouette.
  */
+function traceMaskEdges(grid: Uint8Array, stride: number, start: number): Pt2D[] {
+  const steps = [1, stride, -1, -stride]; // east, south, west, north
+  const aheadLeft = [-stride, 0, -1, -stride - 1];
+  const aheadRight = [0, -1, -stride - 1, -stride];
+  const corners: Pt2D[] = [];
+  let vertex = start;
+  let dir = 0;
+  do {
+    // Mark traversed top edges so the next scan can find separate components.
+    if (dir === 0) grid[vertex] = 2;
+    vertex += steps[dir];
+    const next = grid[vertex + aheadLeft[dir]] ? (dir + 3) % 4
+      : grid[vertex + aheadRight[dir]] ? dir : (dir + 1) % 4;
+    if (next !== dir) {
+      corners.push({ x: vertex % stride - 1, y: Math.floor(vertex / stride) - 1 });
+    }
+    dir = next;
+  } while (vertex !== start || dir !== 0);
+  return corners;
+}
+
+/** Extract a normalized YOLO/COCO contour from the alpha mask at native resolution. */
 export function extractMaskPolygon(
   rgba: Uint8Array | Uint8ClampedArray,
   width: number,
   height: number,
   fallbackBox: BoundingBox2D,
 ): { polygonNorm: number[]; foregroundPixels: number } {
+  // Measure the actual raster bounds, including antialiased pixels outside the projected box.
   let foregroundPixels = 0;
-  const gridSide = Math.min(256, width);
-  const scaleX = width / gridSide;
-  const scaleY = height / gridSide;
-  const rawGrid = new Uint8Array(gridSide * gridSide);
-
+  let minX = width, minY = height, maxX = -1, maxY = -1;
   for (let y = 0; y < height; y++) {
-    const gy = Math.min(gridSide - 1, Math.floor(y / scaleY));
-    const rowOff = y * width * 4;
     for (let x = 0; x < width; x++) {
-      if (rgba[rowOff + x * 4 + 3] >= 16) {
-        foregroundPixels++;
-        const gx = Math.min(gridSide - 1, Math.floor(x / scaleX));
-        rawGrid[gy * gridSide + gx] = 1;
-      }
+      if (rgba[(y * width + x) * 4 + 3] < 16) continue;
+      foregroundPixels++;
+      minX = Math.min(minX, x);
+      maxX = Math.max(maxX, x);
+      minY = Math.min(minY, y);
+      maxY = y;
     }
   }
 
-  if (foregroundPixels < 4) {
+  if (!foregroundPixels) {
     const { xmin, ymin, xmax, ymax } = fallbackBox;
     return {
       foregroundPixels,
       polygonNorm: [
-        Number((xmin / width).toFixed(6)),
-        Number((ymin / height).toFixed(6)),
-        Number((xmax / width).toFixed(6)),
-        Number((ymin / height).toFixed(6)),
-        Number((xmax / width).toFixed(6)),
-        Number((ymax / height).toFixed(6)),
-        Number((xmin / width).toFixed(6)),
-        Number((ymax / height).toFixed(6)),
+        xmin / width, ymin / height, xmax / width, ymin / height,
+        xmax / width, ymax / height, xmin / width, ymax / height,
       ],
     };
   }
 
-  // 1-cell 3x3 morphological bridge prevents 1-px thin antennas from splitting into disjoint islands
-  const grid = new Uint8Array(gridSide * gridSide);
-  let activeCells = 0;
-  let startGx = -1;
-  let startGy = -1;
-
-  for (let gy = 0; gy < gridSide; gy++) {
-    for (let gx = 0; gx < gridSide; gx++) {
-      let hit = rawGrid[gy * gridSide + gx];
-      if (!hit) {
-        for (let dy = -1; dy <= 1 && !hit; dy++) {
-          const ny = gy + dy;
-          if (ny < 0 || ny >= gridSide) continue;
-          for (let dx = -1; dx <= 1; dx++) {
-            const nx = gx + dx;
-            if (nx >= 0 && nx < gridSide && rawGrid[ny * gridSide + nx]) {
-              hit = 1;
-              break;
-            }
-          }
-        }
-      }
-      if (hit) {
-        grid[gy * gridSide + gx] = 1;
-        activeCells++;
-        if (startGx < 0) {
-          startGx = gx;
-          startGy = gy;
-        }
+  // One pixel of padding lets dilation extend beyond even a clipped sensor edge.
+  const stride = maxX - minX + 3;
+  const rows = maxY - minY + 3;
+  const dilated = new Uint8Array(stride * rows);
+  const closed = new Uint8Array(stride * rows);
+  for (let y = 1; y < rows - 1; y++) {
+    const row = (minY + y - 1) * width + minX - 1;
+    for (let x = 1; x < stride - 1; x++) {
+      if (rgba[(row + x) * 4 + 3] < 16) continue;
+      const i = y * stride + x;
+      for (let j = i - stride; j <= i + stride; j += stride) {
+        dilated[j - 1] = dilated[j] = dilated[j + 1] = 1;
       }
     }
   }
 
-  // Clockwise 8-connected Moore neighborhood offsets starting from West (-1, 0)
-  const dirs: readonly [number, number][] = [
-    [-1, 0],
-    [-1, -1],
-    [0, -1],
-    [1, -1],
-    [1, 0],
-    [1, 1],
-    [0, 1],
-    [-1, 1],
-  ];
-
-  const isSet = (x: number, y: number) =>
-    x >= 0 && x < gridSide && y >= 0 && y < gridSide && grid[y * gridSide + x] === 1;
-
-  const mooreContour: Pt2D[] = [];
-  if (startGx >= 0) {
-    let cx = startGx;
-    let cy = startGy;
-    let backDir = 0; // Entered from West (since scan is left-to-right, top-to-bottom)
-    const maxSteps = gridSide * gridSide * 2;
-
-    for (let step = 0; step < maxSteps; step++) {
-      mooreContour.push({
-        x: (cx + 0.5) * scaleX,
-        y: (cy + 0.5) * scaleY,
-      });
-
-      let foundNext = false;
-      for (let k = 1; k <= 8; k++) {
-        const dIdx = (backDir + k) % 8;
-        const nx = cx + dirs[dIdx][0];
-        const ny = cy + dirs[dIdx][1];
-        if (isSet(nx, ny)) {
-          // Backtrack direction is the neighbor just before dIdx, expressed from (nx, ny)
-          const prevIdx = (dIdx + 7) % 8;
-          const bx = cx + dirs[prevIdx][0] - nx;
-          const by = cy + dirs[prevIdx][1] - ny;
-          backDir = dirs.findIndex(([ox, oy]) => ox === bx && oy === by);
-          if (backDir < 0) backDir = (dIdx + 4) % 8;
-          cx = nx;
-          cy = ny;
-          foundNext = true;
-          break;
-        }
+  // Erode with the same 3x3 kernel. Keep the original pixel count for foregroundRatio.
+  for (let y = 1; y < rows - 1; y++) {
+    for (let x = 1; x < stride - 1; x++) {
+      const i = y * stride + x;
+      let hit = 1;
+      for (let j = i - stride; j <= i + stride; j += stride) {
+        hit &= dilated[j - 1] & dilated[j] & dilated[j + 1];
       }
-
-      if (!foundNext || (cx === startGx && cy === startGy && mooreContour.length > 2)) {
-        break;
-      }
+      closed[i] = hit;
     }
   }
 
-  // Verify Moore contour spans the full bounding extent of active cells; if disjoint parts exist, use Scanline Envelope
-  let minCellX = gridSide;
-  let maxCellX = 0;
-  let minCellY = gridSide;
-  let maxCellY = 0;
-  for (let gy = 0; gy < gridSide; gy++) {
-    for (let gx = 0; gx < gridSide; gx++) {
-      if (grid[gy * gridSide + gx]) {
-        if (gx < minCellX) minCellX = gx;
-        if (gx > maxCellX) maxCellX = gx;
-        if (gy < minCellY) minCellY = gy;
-        if (gy > maxCellY) maxCellY = gy;
-      }
+  const rawChain: Pt2D[] = [];
+  for (let i = stride; i < closed.length - stride; i++) {
+    if (closed[i] !== 1 || closed[i - stride]) continue;
+    const ring = traceMaskEdges(closed, stride, i);
+    if (rawChain.length) {
+      // A doubled bridge joins disjoint rings in a single label without adding area.
+      rawChain.push(rawChain[0]);
+      ring.push(ring[0]);
     }
+    for (const point of ring) rawChain.push(point);
   }
 
-  let mMinX = Infinity;
-  let mMaxX = -Infinity;
-  let mMinY = Infinity;
-  let mMaxY = -Infinity;
-  for (const p of mooreContour) {
-    if (p.x < mMinX) mMinX = p.x;
-    if (p.x > mMaxX) mMaxX = p.x;
-    if (p.y < mMinY) mMinY = p.y;
-    if (p.y > mMaxY) mMaxY = p.y;
+  // Straight runs are already collapsed. Keep small silhouettes pixel-exact.
+  let simplified = rawChain;
+  if (rawChain.length > 64) {
+    const half = Math.floor(rawChain.length / 2);
+    const eps = Math.max(0.5, Math.max(stride - 2, rows - 2) * 0.0022);
+    simplified = simplifyRDP(rawChain.slice(0, half + 1), eps)
+      .slice(0, -1)
+      .concat(simplifyRDP(rawChain.slice(half).concat([rawChain[0]]), eps).slice(0, -1));
+    if (simplified.length < 3) simplified = rawChain;
   }
-
-  const expectedW = Math.max(1, (maxCellX - minCellX + 1) * scaleX);
-  const expectedH = Math.max(1, (maxCellY - minCellY + 1) * scaleY);
-  const mooreCoversAll =
-    mooreContour.length >= 4 &&
-    mMaxX - mMinX >= expectedW * 0.85 &&
-    mMaxY - mMinY >= expectedH * 0.85 &&
-    activeCells > 0;
-
-  let rawChain: Pt2D[];
-  if (mooreCoversAll) {
-    rawChain = mooreContour;
-  } else {
-    // Guaranteed-complete Scanline Left/Right Envelope
-    const leftSide: Pt2D[] = [];
-    const rightSide: Pt2D[] = [];
-    for (let gy = minCellY; gy <= maxCellY; gy++) {
-      let lx = -1;
-      let rx = -1;
-      for (let gx = minCellX; gx <= maxCellX; gx++) {
-        if (grid[gy * gridSide + gx]) {
-          if (lx < 0) lx = gx;
-          rx = gx;
-        }
-      }
-      if (lx >= 0) {
-        leftSide.push({ x: lx * scaleX, y: (gy + 0.5) * scaleY });
-        rightSide.push({ x: (rx + 1) * scaleX, y: (gy + 0.5) * scaleY });
-      }
-    }
-    rawChain = leftSide.concat(rightSide.reverse());
-  }
-
-  // Simplify closed contour via RDP on two halves so start/end seam is preserved cleanly
-  const half = Math.floor(rawChain.length / 2);
-  const eps = Math.max(1.1, width * 0.0022);
-  let simplified =
-    half >= 2
-      ? simplifyRDP(rawChain.slice(0, half + 1), eps)
-          .slice(0, -1)
-          .concat(simplifyRDP(rawChain.slice(half).concat([rawChain[0]]), eps).slice(0, -1))
-      : rawChain;
 
   // Cap max vertices at 64 for compact, fast-loading YOLO-Seg labels
   if (simplified.length > 64) {
@@ -603,22 +510,9 @@ export function extractMaskPolygon(
     simplified = decimated;
   }
 
-  if (simplified.length < 3) {
-    const { xmin, ymin, xmax, ymax } = fallbackBox;
-    simplified = [
-      { x: xmin, y: ymin },
-      { x: xmax, y: ymin },
-      { x: xmax, y: ymax },
-      { x: xmin, y: ymax },
-    ];
-  }
-
   const polygonNorm: number[] = [];
   for (const pt of simplified) {
-    polygonNorm.push(
-      Number(Math.max(0, Math.min(1, pt.x / width)).toFixed(6)),
-      Number(Math.max(0, Math.min(1, pt.y / height)).toFixed(6)),
-    );
+    polygonNorm.push((minX + pt.x) / width, (minY + pt.y) / height);
   }
 
   return { polygonNorm, foregroundPixels };
@@ -636,6 +530,8 @@ export function projectTargetAnnotations(
   stride = 1,
 ): {
   bbox: BoundingBox2D | null;
+  unclippedBounds: Pick<BoundingBox2D, 'xmin' | 'ymin' | 'xmax' | 'ymax'> | null;
+  isTruncated: boolean;
   obb: OrientedBox2D | null;
   keypoints: Keypoint2D[];
   viewDirectionBody: [number, number, number];
@@ -655,6 +551,7 @@ export function projectTargetAnnotations(
   const mvp = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, modelView);
   const e = mvp.elements;
   const mv = modelView.elements;
+  const inDepthRange = (depth: number) => depth >= camera.near && depth <= camera.far;
 
   let minX = Infinity;
   let minY = Infinity;
@@ -676,11 +573,9 @@ export function projectTargetAnnotations(
     const y = verts[i + 1];
     const z = verts[i + 2];
 
-    const zCam = mv[2] * x + mv[6] * y + mv[10] * z + mv[14];
-    if (zCam >= -1e-4) continue;
-
+    // PerspectiveCamera's clip W is the positive camera-space depth (-Z).
     const wClip = e[3] * x + e[7] * y + e[11] * z + e[15];
-    if (wClip <= 1e-6) continue;
+    if (!inDepthRange(wClip)) continue;
 
     const xNdc = (e[0] * x + e[4] * y + e[8] * z + e[12]) / wClip;
     const yNdc = (e[1] * x + e[5] * y + e[9] * z + e[13]) / wClip;
@@ -703,6 +598,14 @@ export function projectTargetAnnotations(
     }
   }
   for (let i = 0; i < blockLength; i++) projectedPts.push(block[i]);
+
+  const unclippedBounds = projectedPts.length
+    ? { xmin: minX, ymin: minY, xmax: maxX, ymax: maxY }
+    : null;
+  // Ignore only floating-point roundoff at the exact sensor edge, before pixel rounding.
+  const epsilon = 32 * Number.EPSILON * Math.max(width, height);
+  const isTruncated = unclippedBounds !== null &&
+    (minX < -epsilon || minY < -epsilon || maxX > width + epsilon || maxY > height + epsilon);
 
   let bbox: BoundingBox2D | null = null;
   let obb: OrientedBox2D | null = null;
@@ -727,8 +630,7 @@ export function projectTargetAnnotations(
       };
       // Keep the original pixel coordinates for enclosure, before AABB display rounding.
       const bounds = { ...bbox, xmin, ymin, xmax, ymax };
-      const clipped = minX < 0 || minY < 0 || maxX > width || maxY > height;
-      obb = clipped
+      obb = isTruncated
         ? axisAlignedOBB(bounds, width, height)
         : computeMinimumAreaOBB(projectedPts, width, height, bounds);
     }
@@ -740,7 +642,7 @@ export function projectTargetAnnotations(
     const u = (clipPt.x * 0.5 + 0.5) * width;
     const v = (0.5 - clipPt.y * 0.5) * height;
     const depthM = -camPt.z;
-    const inFrame = depthM > 0 && u >= 0 && u <= width && v >= 0 && v <= height;
+    const inFrame = inDepthRange(depthM) && u >= 0 && u <= width && v >= 0 && v <= height;
     return {
       name,
       u: Number(u.toFixed(2)),
@@ -760,9 +662,8 @@ export function projectTargetAnnotations(
     Number(camInBody.z.toFixed(5)),
   ];
 
-  // Exact OpenCV / SPEED+ pinhole camera-frame pose:
-  // S = diag(1, -1, -1) = 180 deg rotation around +X (q = [1, 0, 0, 0]), mapping Three.js (+X, +Y, -Z) -> OpenCV (+X, +Y, +Z).
-  // Guarantees K * (R(cameraQuaternionXYZW) * P_body + translationCamM) == [u, v] to sub-pixel precision!
+  // Model root -> OpenCV camera. Apply the same S = diag(1, -1, -1)
+  // to both parts of the Three.js model-view transform.
   const qFlipX180 = new THREE.Quaternion(1, 0, 0, 0);
   const qCamWorld = new THREE.Quaternion();
   const qTargetWorld = new THREE.Quaternion();
@@ -770,28 +671,23 @@ export function projectTargetAnnotations(
   targetObject.getWorldQuaternion(qTargetWorld);
 
   // Phase 2 Left-Handed World & Camera Quaternions ({W, X, Y, Z}) + Phase 1 ONNX 6 Spherical Angles
-  const satQuatWXYZ = computeLeftHandedSatQuat(qTargetWorld);
-  const camQuatWXYZ = computeLeftHandedCamQuat(qCamWorld);
+  const satQuatWXYZ = computeLeftHandedSatQuat(qTargetWorld, 12);
+  const camQuatWXYZ = computeLeftHandedCamQuat(qCamWorld, 12);
   const sixAngles = computeSixSphericalAngles(satQuatWXYZ, camQuatWXYZ);
 
   const qCv = qFlipX180.multiply(qCamWorld.clone().invert()).multiply(qTargetWorld).normalize();
-  // Canonicalize sign (w >= 0) for consistent 6-DoF regression targets
+  // Canonicalize sign (w >= 0). Keep the extrinsics at full precision:
+  // even a 0.05 mm rounding error can shift a long-lens projection by > 0.01 px.
   const sign = qCv.w < 0 ? -1 : 1;
   const cameraQuaternionXYZW: [number, number, number, number] = [
-    Number((qCv.x * sign).toFixed(6)),
-    Number((qCv.y * sign).toFixed(6)),
-    Number((qCv.z * sign).toFixed(6)),
-    Number((qCv.w * sign).toFixed(6)),
+    qCv.x * sign, qCv.y * sign, qCv.z * sign, qCv.w * sign,
   ];
-
-  const translationCamM: [number, number, number] = [
-    Number(mv[12].toFixed(4)),
-    Number((-mv[13]).toFixed(4)),
-    Number((-mv[14]).toFixed(4)),
-  ];
+  const translationCamM: [number, number, number] = [mv[12], -mv[13], -mv[14]];
 
   return {
     bbox,
+    unclippedBounds,
+    isTruncated,
     obb,
     keypoints,
     viewDirectionBody,
