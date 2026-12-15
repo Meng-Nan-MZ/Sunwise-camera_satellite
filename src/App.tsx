@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import * as THREE from 'three';
 import type {
   BackdropMode,
   BatchSynthConfig,
   CapturedSample,
   ConcreteBackdrop,
+  DistanceMode,
   ExportStructureMode,
   LiveTelemetry,
   ManualCameraState,
@@ -30,6 +31,10 @@ import { buildZipInBackground } from './core/workerClient.ts';
 import {
   CAPTURE_LIMITS, validateManualCamera, validateBatchConfig, validateOptics, validateTrajectory,
 } from './core/validation.ts';
+import {
+  DATASET_RECIPES, INITIAL_BATCH_SETTINGS, trajectoryPreviewPose, updateBatchSettings,
+} from './core/batchSettings.ts';
+import { withViewfinderPose } from './core/viewfinder.ts';
 import { StudioTasks, type TaskProgress, isCancelled, describeError } from './core/studioTasks.ts';
 import { prepareExport, previewExport, type ExportTarget, MIB, formatSize } from './core/prepareExport.ts';
 import { ZIP_MAX_ENTRIES } from './core/zip.ts';
@@ -84,11 +89,6 @@ const BACKDROP_SHORT: Record<BackdropMode, string> = {
   earth_nadir: '低轨云海',
 };
 
-const DEFAULT_TRAJECTORY_WAYPOINTS: TrajectoryWaypoint[] = [
-  { id: 'wp_start', label: '起点', eulerDeg: [0, -180, 0], distanceKm: 20, shiftX: 0, shiftY: 0 },
-  { id: 'wp_end', label: '终点', eulerDeg: [0, 180, 0], distanceKm: 20, shiftX: 0, shiftY: 0 },
-];
-
 const TRAJECTORY_TEMPLATES: {
   id: string;
   label: string;
@@ -129,110 +129,6 @@ const TRAJECTORY_TEMPLATES: {
   },
 ];
 
-interface RecipePreset {
-  id: string;
-  label: string;
-  sub: string;
-  patch: Partial<BatchSynthConfig>;
-}
-
-const DATASET_RECIPES: RecipePreset[] = [
-  {
-    id: 'pose_benchmark',
-    label: '位姿真值基准',
-    sub: '20 张/款 · 1024 纯黑无噪',
-    patch: {
-      opticsMode: 'auto_fit',
-      strategy: 'fibonacci_sphere',
-      samplesPerModel: 20,
-      resolution: 1024,
-      colorMode: 'mono',
-      distanceRangeKm: [10, 30],
-      maxShiftRatio: 0,
-      allowEdgeTruncation: false,
-      negativeRatio: 0,
-      backdrop: 'black',
-      randomizeSun: true,
-      psfBlurPx: 0,
-      strayLightProb: 0,
-      maxMotionBlurPx: 0,
-      noise: 'none',
-      exposureJitter: 0,
-    },
-  },
-  {
-    id: 'custom_sweep',
-    label: '自定义轨迹扫描',
-    sub: '24 张/款 · 可控姿态/距离',
-    patch: {
-      opticsMode: 'auto_fit',
-      strategy: 'custom_trajectory',
-      samplesPerModel: 24,
-      resolution: 1024,
-      colorMode: 'mono',
-      distanceRangeKm: [10, 30],
-      maxShiftRatio: 0,
-      allowEdgeTruncation: false,
-      negativeRatio: 0,
-      backdrop: 'black',
-      randomizeSun: false,
-      psfBlurPx: 0,
-      strayLightProb: 0,
-      maxMotionBlurPx: 0,
-      noise: 'none',
-      exposureJitter: 0,
-    },
-  },
-  {
-    id: 'yolo_pro',
-    label: 'YOLO 泛化检测',
-    sub: '40 张/款 · 混合域抗干扰',
-    patch: {
-      opticsMode: 'auto_fit',
-      strategy: 'fibonacci_sphere',
-      samplesPerModel: 40,
-      resolution: 1024,
-      colorMode: 'mono',
-      distanceRangeKm: [10, 30],
-      maxShiftRatio: 0.82,
-      allowEdgeTruncation: false,
-      negativeRatio: 0.08,
-      backdrop: 'mixed',
-      randomizeSun: true,
-      psfBlurPx: 0.3,
-      strayLightProb: 0.15,
-      maxMotionBlurPx: 0.8,
-      noise: 'low',
-      exposureJitter: 0.1,
-    },
-  },
-  {
-    id: 'speed_6dof',
-    label: '固定内参位姿',
-    sub: '60 张/款 · 恒定矩阵 K',
-    patch: {
-      opticsMode: 'physical_fixed',
-      focalLengthMm: 1200,
-      sensorSizeMm: 7.06,
-      strategy: 'fibonacci_sphere',
-      samplesPerModel: 60,
-      resolution: 1024,
-      colorMode: 'mono',
-      distanceRangeKm: [10, 30],
-      maxShiftRatio: 0.45,
-      allowEdgeTruncation: false,
-      negativeRatio: 0,
-      backdrop: 'black',
-      randomizeSun: true,
-      psfBlurPx: 0,
-      strayLightProb: 0,
-      maxMotionBlurPx: 0,
-      noise: 'none',
-      exposureJitter: 0,
-    },
-  },
-];
-
 const INITIAL_SAT_QUAT = { W: 1, X: 0, Y: 0, Z: 0 };
 const INITIAL_CAM_QUAT = { W: 0.5, X: 0.5, Y: -0.5, Z: 0.5 };
 const INITIAL_SIX_ANGLES = computeSixSphericalAngles(INITIAL_SAT_QUAT, INITIAL_CAM_QUAT);
@@ -269,7 +165,6 @@ export default function App() {
     'viewfinder',
   );
   const [rightTab, setRightTab] = useState<'batch' | 'manual'>('batch');
-  const [activeRecipeId, setActiveRecipeId] = useState<string>('pose_benchmark');
 
   const [exportStructureMode, setExportStructureMode] =
     useState<ExportStructureMode>('concise');
@@ -284,6 +179,7 @@ export default function App() {
 
   const [isRecordingTrajectory, setIsRecordingTrajectory] = useState(false);
   const [isPreviewingTrajectory, setIsPreviewingTrajectory] = useState(false);
+  const [redrawRevision, redrawViewfinder] = useReducer((n: number) => n + 1, 0);
   const [autoTurntable, setAutoTurntable] = useState(false);
   const [trajectoryProgress, setTrajectoryProgress] = useState(0);
 
@@ -311,34 +207,11 @@ export default function App() {
   });
   const [backdropSeed, setBackdropSeed] = useState(202611);
 
-  const [batchConfig, setBatchConfig] = useState<BatchSynthConfig>({
-    opticsMode: 'auto_fit',
-    focalLengthMm: 1200,
-    sensorSizeMm: 7.06,
-    strategy: 'fibonacci_sphere',
-    samplesPerModel: 20,
-    resolution: 1024,
-    colorMode: 'mono',
-    imageFormat: 'png',
-    includeMasks: true,
-    distanceRangeKm: [10, 30],
-    trajectoryWaypoints: DEFAULT_TRAJECTORY_WAYPOINTS,
-    maxShiftRatio: 0,
-    allowEdgeTruncation: false,
-    negativeRatio: 0,
-    randomizeSun: true,
-    sunElevationRange: [-40, 65],
-    sunIntensityRange: [2.0, 4.4],
-    backdrop: 'black',
-    psfBlurPx: 0,
-    maxMotionBlurPx: 0,
-    strayLightProb: 0,
-    noise: 'none',
-    exposureJitter: 0,
-    trainSplitRatio: 0.8,
-    seed: 42,
-    payloadMountEulerDeg: [0, 0, 0],
-  });
+  const [batchSettings, setBatchConfig] = useReducer(updateBatchSettings, INITIAL_BATCH_SETTINGS);
+  const batchConfig = useMemo(
+    () => ({ ...batchSettings.config, manualDistanceKm: manual.distanceKm }),
+    [batchSettings.config, manual.distanceKm],
+  );
 
   const [samples, setSamples] = useState<CapturedSample[]>([]);
   const [inspectingId, setInspectingId] = useState<string | null>(null);
@@ -501,6 +374,12 @@ export default function App() {
     };
   }, [showToast]);
 
+  const previewTrajectoryAt = useCallback((t: number) => {
+    const point = interpolateTrajectoryWaypoints(batchConfig.trajectoryWaypoints, t);
+    const pose = trajectoryPreviewPose(point, batchConfig.distanceMode);
+    setManual((prev) => ({ ...prev, ...pose }));
+  }, [batchConfig.trajectoryWaypoints, batchConfig.distanceMode]);
+
   // Live 3D Trajectory Preview playback loop
   useEffect(() => {
     if (!isPreviewingTrajectory) return;
@@ -515,36 +394,16 @@ export default function App() {
     const tick = (now: number) => {
       const dt = Math.min(0.08, (now - last) / 1000);
       last = now;
-      curT += dt * 0.24; // ~4.2 sec full sweep
-      if (curT >= 1) {
-        curT = 1;
-        setTrajectoryProgress(1);
-        const pose = interpolateTrajectoryWaypoints(batchConfig.trajectoryWaypoints, 1);
-        setManual((prev) => ({
-          ...prev,
-          eulerDeg: pose.eulerDeg,
-          distanceKm: pose.distanceKm,
-          shiftX: pose.shiftX,
-          shiftY: pose.shiftY,
-        }));
-        setIsPreviewingTrajectory(false);
-        return;
-      }
+      curT = Math.min(1, curT + dt * 0.24); // ~4.2 sec full sweep
       setTrajectoryProgress(Number(curT.toFixed(3)));
-      const pose = interpolateTrajectoryWaypoints(batchConfig.trajectoryWaypoints, curT);
-      setManual((prev) => ({
-        ...prev,
-        eulerDeg: pose.eulerDeg,
-        distanceKm: pose.distanceKm,
-        shiftX: pose.shiftX,
-        shiftY: pose.shiftY,
-      }));
-      raf = requestAnimationFrame(tick);
+      previewTrajectoryAt(curT);
+      if (curT === 1) setIsPreviewingTrajectory(false);
+      else raf = requestAnimationFrame(tick);
     };
 
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [isPreviewingTrajectory, batchConfig.trajectoryWaypoints, trajectoryIssue]);
+  }, [isPreviewingTrajectory, previewTrajectoryAt, trajectoryIssue]);
 
   const activeModel = useMemo(
     () => catalog.find((m) => m.id === activeModelId) ?? null,
@@ -623,16 +482,9 @@ export default function App() {
       setAutoTurntable(false);
       setIsPreviewingTrajectory(false);
       setTrajectoryProgress(tNorm);
-      const pose = interpolateTrajectoryWaypoints(batchConfig.trajectoryWaypoints, tNorm);
-      setManual((prev) => ({
-        ...prev,
-        eulerDeg: pose.eulerDeg,
-        distanceKm: pose.distanceKm,
-        shiftX: pose.shiftX,
-        shiftY: pose.shiftY,
-      }));
+      previewTrajectoryAt(tNorm);
     },
-    [batchConfig.trajectoryWaypoints, trajectoryIssue],
+    [previewTrajectoryAt, trajectoryIssue],
   );
 
   const handleRandomizeFrame = useCallback(() => {
@@ -727,7 +579,8 @@ export default function App() {
 
   const runBatchWithConfig = useCallback(
     async (effectiveConfig: BatchSynthConfig) => {
-      if (!engineRef.current || tasks.busy) return;
+      const engine = engineRef.current;
+      if (!engine || tasks.busy) return;
       setIsRecordingTrajectory(false);
       setIsPreviewingTrajectory(false);
       const targets =
@@ -739,32 +592,37 @@ export default function App() {
 
       const job = tasks.begin('batch', '批量合成');
       if (!job) return;
+      setAutoTurntable(false);
       setTaskError('');
       try {
-        validateBatchConfig(effectiveConfig, samples.length);
-        const positive = targets.length * effectiveConfig.samplesPerModel;
-        setBatchProgress({
-          completed: 0,
-          skipped: 0,
-          total: positive + Math.round(positive * effectiveConfig.negativeRatio),
-          currentModelName: targets[0].name,
-          samplesPerSec: 0,
-        });
-        const { captured, skipped } = await engineRef.current.runBatchSynthesis(
-          targets,
-          effectiveConfig,
-          samples.length,
-          job.signal,
-          (newBatch) => {
-            if (!engineRef.current) {
-              newBatch.forEach(revokeSampleUrls);
-              return;
-            }
-            const reversed = [...newBatch].reverse();
-            setSamples((prev) => [...reversed, ...prev]);
+        const { captured, skipped } = await withViewfinderPose(
+          manual, handleManualChange, redrawViewfinder, () => {
+            validateBatchConfig(effectiveConfig, samples.length);
+            const positive = targets.length * effectiveConfig.samplesPerModel;
+            setBatchProgress({
+              completed: 0,
+              skipped: 0,
+              total: positive + Math.round(positive * effectiveConfig.negativeRatio),
+              currentModelName: targets[0].name,
+              samplesPerSec: 0,
+            });
+            return engine.runBatchSynthesis(
+              targets,
+              effectiveConfig,
+              samples.length,
+              job.signal,
+              (newBatch) => {
+                if (!engineRef.current) {
+                  newBatch.forEach(revokeSampleUrls);
+                  return;
+                }
+                const reversed = [...newBatch].reverse();
+                setSamples((prev) => [...reversed, ...prev]);
+              },
+              setBatchProgress,
+              availableBytes,
+            );
           },
-          setBatchProgress,
-          availableBytes,
         );
         const status = job.signal.aborted ? '已停止合成' : '合成完成';
         const warning = skipped ? `，跳过 ${skipped} 帧（目标未入画、过小或截断不符合设置），请检查距离、焦距和构图` : '';
@@ -776,7 +634,7 @@ export default function App() {
         job.finish();
       }
     },
-    [tasks, availableBytes, checkedModels, activeModel, samples.length, showToast],
+    [tasks, availableBytes, checkedModels, activeModel, samples.length, manual, handleManualChange, showToast],
   );
 
   const handleStartBatch = useCallback(() => {
@@ -793,6 +651,7 @@ export default function App() {
       ...batchConfig,
       strategy: 'fibonacci_sphere',
       samplesPerModel: Math.max(8, batchConfig.samplesPerModel),
+      distanceMode: batchConfig.distanceMode === 'trajectory' ? 'range' : batchConfig.distanceMode,
       distanceRangeKm: [10, 30],
       maxShiftRatio: 0.85,
       allowEdgeTruncation: false,
@@ -802,7 +661,7 @@ export default function App() {
       strayLightProb: 0.18,
       seed: (batchConfig.seed + samples.length + 7) >>> 0,
     };
-    setBatchConfig(balancedConfig);
+    setBatchConfig(() => balancedConfig);
     void runBatchWithConfig(balancedConfig);
   }, [tasks, batchConfig, samples.length, runBatchWithConfig]);
 
@@ -1485,6 +1344,7 @@ export default function App() {
               setAutoTurntable={setAutoTurntable}
               isPreviewingTrajectory={isPreviewingTrajectory}
               isBatchRunning={Boolean(batchProgress)}
+              redrawRevision={redrawRevision}
               isRecordingTrajectory={isRecordingTrajectory}
               recordedWaypointCount={batchConfig.trajectoryWaypoints.length}
               onRecordWaypoint={handleRecordWaypoint}
@@ -1872,17 +1732,21 @@ export default function App() {
             >
               {rightTab === 'batch' ? (
                 <div className="control-stack">
-                  {/* 1. Scenario Presets */}
+                  <div className="field-row">
+                    <span>合成预设</span>
+                    <strong aria-live="polite">{batchSettings.recipe?.label ?? '自定义组合'}</strong>
+                  </div>
                   <div className="recipe-grid">
                     {DATASET_RECIPES.map((r) => (
                       <button
                         key={r.id}
                         type="button"
-                        className={`recipe-card ${activeRecipeId === r.id ? 'active' : ''}`}
+                        className={`recipe-card ${batchSettings.recipe?.id === r.id ? 'active' : ''}`}
                         disabled={busy}
                         onClick={() => {
-                          setActiveRecipeId(r.id);
-                          setBatchConfig((prev) => ({ ...prev, ...r.patch }));
+                          setIsRecordingTrajectory(false);
+                          setIsPreviewingTrajectory(false);
+                          setBatchConfig(r);
                           setManual((m) => ({
                             ...m,
                             ...(r.patch.noise !== undefined ? { noise: r.patch.noise } : {}),
@@ -1906,39 +1770,94 @@ export default function App() {
                   {/* 2. Primary Count & Trigger Surface */}
                   <div className="batch-action-card">
                     <div className="field-row">
-                      <span>姿态采样模式</span>
+                      <label htmlFor="batch-strategy">姿态采样模式</label>
                       <select
+                        id="batch-strategy"
+                        disabled={busy}
                         className="auto-select"
                         value={batchConfig.strategy}
-                        onChange={(e) =>
-                          setBatchConfig((p) => ({
-                            ...p,
-                            strategy: e.target.value as SamplingStrategy,
-                          }))
-                        }
+                        onChange={(e) => {
+                          const strategy = e.target.value as SamplingStrategy;
+                          setIsRecordingTrajectory(false);
+                          setIsPreviewingTrajectory(false);
+                          setBatchConfig((p) => ({ ...p, strategy }));
+                        }}
                       >
                         <option value="fibonacci_sphere">Fibonacci 球面均匀</option>
-                        <option value="custom_trajectory">自定义姿态/距离轨迹</option>
+                        <option value="custom_trajectory">自定义轨迹</option>
                         <option value="flyby_sequence">随机交会连续轨迹</option>
                         <option value="random_so3">SO(3) 全姿态随机</option>
                       </select>
                     </div>
 
                     <div className="field-row">
-                      <span>每款采集张数</span>
+                      <label htmlFor="batch-count">每款采集张数</label>
                       <input
+                        id="batch-count"
+                        disabled={busy}
                         type="number"
                         min={CAPTURE_LIMITS.samplesPerModel[0]}
                         max={CAPTURE_LIMITS.samplesPerModel[1]}
                         className="num-input mono"
                         value={inputNumber(batchConfig.samplesPerModel)}
-                        onChange={(e) =>
-                          setBatchConfig((p) => ({
-                            ...p,
-                              samplesPerModel: e.target.valueAsNumber,
-                          }))
-                        }
+                        onChange={(e) => {
+                          const samplesPerModel = e.target.valueAsNumber;
+                          setBatchConfig((p) => ({ ...p, samplesPerModel }));
+                        }}
                       />
+                    </div>
+
+                    <label className="field-row">
+                      <span>距离模式</span>
+                      <select
+                        className="auto-select"
+                        disabled={busy}
+                        value={batchConfig.distanceMode}
+                        onChange={(e) => {
+                          const distanceMode = e.target.value as DistanceMode;
+                          setBatchConfig((p) => ({ ...p, distanceMode }));
+                        }}
+                      >
+                        <option value="range">
+                          {batchConfig.strategy === 'flyby_sequence' ? '范围内由远及近' : '范围内随机'}
+                        </option>
+                        <option value="manual">手动固定 · {manual.distanceKm} km</option>
+                        {batchConfig.strategy === 'custom_trajectory' && (
+                          <option value="trajectory">跟随轨迹节点</option>
+                        )}
+                      </select>
+                    </label>
+                    {batchConfig.distanceMode === 'range' && (
+                      <div className="field-row">
+                        <span>距离范围 (km)</span>
+                        <div className="dual-num">
+                          {([0, 1] as const).map((index) => (
+                            <Fragment key={index}>
+                              {index === 1 && <span>至</span>}
+                              <input
+                                aria-label={index === 0 ? '距离下限 (km)' : '距离上限 (km)'}
+                                type="number"
+                                disabled={busy}
+                                min={CAPTURE_LIMITS.batchDistanceKm[0]}
+                                max={CAPTURE_LIMITS.batchDistanceKm[1]}
+                                className="num-input mono"
+                                value={inputNumber(batchConfig.distanceRangeKm[index])}
+                                onChange={(e) => {
+                                  const value = e.target.valueAsNumber;
+                                  setBatchConfig((p) => {
+                                    const distanceRangeKm: [number, number] = [...p.distanceRangeKm];
+                                    distanceRangeKm[index] = value;
+                                    return { ...p, distanceRangeKm };
+                                  });
+                                }}
+                              />
+                            </Fragment>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    <div className="summary-meta">
+                      预设仅用于填入参数，合成以当前采样模式、张数和距离设置为准。
                     </div>
 
                     <div className="batch-scope-row">
@@ -2035,6 +1954,9 @@ export default function App() {
                         <span className="mono">{batchConfig.trajectoryWaypoints.length} 节点</span>
                       </div>
 
+                      {batchConfig.distanceMode === 'range' && (
+                        <div className="summary-meta">预览显示节点距离，合成时在设定范围内随机取距。</div>
+                      )}
                       <div className="traj-template-grid">
                         {TRAJECTORY_TEMPLATES.map((tpl) => (
                           <button
@@ -2050,13 +1972,7 @@ export default function App() {
                                   eulerDeg: [...w.eulerDeg],
                                 })),
                               }));
-                              const first = tpl.waypoints[0];
-                              handleManualChange({
-                                eulerDeg: [...first.eulerDeg],
-                                distanceKm: first.distanceKm,
-                                shiftX: first.shiftX ?? 0,
-                                shiftY: first.shiftY ?? 0,
-                              });
+                              handleManualChange(trajectoryPreviewPose(tpl.waypoints[0], batchConfig.distanceMode));
                               setTrajectoryProgress(0);
                             }}
                           >
@@ -2443,45 +2359,6 @@ export default function App() {
                       </span>
                     </summary>
                     <div className="accordion-body">
-                      <div className="field-row">
-                        <span>距离范围 (km)</span>
-                        <div className="dual-num">
-                          <input
-                            type="number"
-                            min={CAPTURE_LIMITS.batchDistanceKm[0]}
-                            max={CAPTURE_LIMITS.batchDistanceKm[1]}
-                            className="num-input mono"
-                            value={inputNumber(batchConfig.distanceRangeKm[0])}
-                            onChange={(e) =>
-                              setBatchConfig((p) => ({
-                                ...p,
-                                distanceRangeKm: [
-                                  e.target.valueAsNumber,
-                                  p.distanceRangeKm[1],
-                                ],
-                              }))
-                            }
-                          />
-                          <span>~</span>
-                          <input
-                            type="number"
-                            min={CAPTURE_LIMITS.batchDistanceKm[0]}
-                            max={CAPTURE_LIMITS.batchDistanceKm[1]}
-                            className="num-input mono"
-                            value={inputNumber(batchConfig.distanceRangeKm[1])}
-                            onChange={(e) =>
-                              setBatchConfig((p) => ({
-                                ...p,
-                                distanceRangeKm: [
-                                  p.distanceRangeKm[0],
-                                  e.target.valueAsNumber,
-                                ],
-                              }))
-                            }
-                          />
-                        </div>
-                      </div>
-
                       <div className="field-row">
                         <span>背景域</span>
                         <select

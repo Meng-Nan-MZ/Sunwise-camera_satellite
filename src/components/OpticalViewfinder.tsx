@@ -16,6 +16,7 @@ import {
 } from '../core/captureEngine.ts';
 import { computeSolarPhaseAngleDeg, projectTargetAnnotations } from '../core/projection.ts';
 import { computeSixSphericalAngles } from '../core/poseTruth.ts';
+import { viewfinderFrameKey } from '../core/viewfinder.ts';
 import { CAPTURE_LIMITS } from '../core/validation.ts';
 import {
   drawOpticalStrayLight,
@@ -54,6 +55,7 @@ interface Props {
   setAutoTurntable: (enabled: boolean) => void;
   isPreviewingTrajectory: boolean;
   isBatchRunning: boolean;
+  redrawRevision: number;
   isRecordingTrajectory?: boolean;
   recordedWaypointCount?: number;
   onRecordWaypoint?: (
@@ -93,6 +95,7 @@ export default function OpticalViewfinder({
   setAutoTurntable,
   isPreviewingTrajectory,
   isBatchRunning,
+  redrawRevision,
   isRecordingTrajectory = false,
   recordedWaypointCount = 0,
   onRecordWaypoint,
@@ -153,7 +156,11 @@ export default function OpticalViewfinder({
   const latestShowAxes = useRef(showAxes);
   latestShowAxes.current = showAxes;
   const latestAutoTurntable = useRef(autoTurntable);
-  latestAutoTurntable.current = autoTurntable;
+  latestAutoTurntable.current = autoTurntable && !isBatchRunning;
+  const isBatchRunningRef = useRef(isBatchRunning);
+  isBatchRunningRef.current = isBatchRunning;
+  const latestRedrawRevision = useRef(redrawRevision);
+  latestRedrawRevision.current = redrawRevision;
   const latestIsActive = useRef(isActive);
   latestIsActive.current = isActive;
   const latestIsRecording = useRef(isRecordingTrajectory);
@@ -381,6 +388,7 @@ export default function OpticalViewfinder({
     let lastOverlayPush = 0;
     // Render-on-demand state: the WebGL frame and live telemetry are only recomputed when an
     // input that affects them changes (pose, optics, lighting, viewport, model, axes visibility).
+    const renderSize = new THREE.Vector2();
     let lastFrameKey = '';
     let lastAsset: LoadedSatelliteAsset | null = null;
     let lastFovDeg = 0;
@@ -413,29 +421,16 @@ export default function OpticalViewfinder({
       const sw = Math.max(1, latestStageSize.current.width);
       const sh = Math.max(1, latestStageSize.current.height);
 
-      const frameKey = [
-        ex,
-        ey,
-        ez,
-        cur.distanceKm,
-        cur.shiftX,
-        cur.shiftY,
-        cur.opticsMode,
-        cur.focalLengthMm,
-        cur.sensorSizeMm,
-        cur.sunAzimuthDeg,
-        cur.sunElevationDeg,
-        cur.sunIntensity,
-        cur.backdrop,
-        cur.resolution,
-        sw,
-        sh,
-        latestShowAxes.current ? 1 : 0,
-      ].join('|');
+      // Turntable yaw is advanced locally before React receives the new angles.
+      const frameKey = turntable ? '' : viewfinderFrameKey(
+        cur, sw, sh, latestShowAxes.current, latestRedrawRevision.current, isBatchRunningRef.current,
+      );
 
       if (turntable || frameKey !== lastFrameKey || asset !== lastAsset) {
-        lastFrameKey = frameKey;
-        lastAsset = asset;
+        // setSize clears the drawing buffer. Resize and draw together so a delayed
+        // React effect cannot erase a frame whose key is already cached.
+        renderer.getSize(renderSize);
+        if (renderSize.x !== sw || renderSize.y !== sh) renderer.setSize(sw, sh, false);
 
         const eulerRad = new THREE.Euler(
           THREE.MathUtils.degToRad(ex),
@@ -487,6 +482,8 @@ export default function OpticalViewfinder({
         );
 
         renderer.render(scene, camera);
+        lastFrameKey = frameKey;
+        lastAsset = asset;
         lastFovDeg = fovDeg;
         telemetryPending = true;
       }
@@ -553,6 +550,8 @@ export default function OpticalViewfinder({
       syncLoop();
     };
     const onVisibilityChange = () => syncLoop();
+    const onContextRestored = () => { lastFrameKey = ''; };
+    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
     shell.addEventListener(
       'contentvisibilityautostatechange',
@@ -568,6 +567,7 @@ export default function OpticalViewfinder({
         onContentVisibilityAutoStateChange,
       );
       document.removeEventListener('visibilitychange', onVisibilityChange);
+      renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       loopControlRef.current = null;
       targetGroup.clear();
       envTarget.dispose();
@@ -581,12 +581,6 @@ export default function OpticalViewfinder({
   useEffect(() => {
     loopControlRef.current?.sync();
   }, [isActive]);
-
-  useEffect(() => {
-    const renderer = rendererRef.current;
-    if (!renderer) return;
-    renderer.setSize(stageSize.width, stageSize.height, true);
-  }, [stageSize.width, stageSize.height]);
 
   useEffect(() => {
     if (!model) return;
@@ -943,7 +937,7 @@ export default function OpticalViewfinder({
                 <input
                   type="checkbox"
                   checked={autoTurntable}
-                  disabled={isPreviewingTrajectory}
+                  disabled={isPreviewingTrajectory || isBatchRunning}
                   onChange={(e) => setAutoTurntable(e.target.checked)}
                 />
                 <span>自动旋转巡航</span>

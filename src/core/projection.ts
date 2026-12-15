@@ -26,7 +26,7 @@ export interface ExtractedModelGeometry {
   keypoints3D: { name: string; point: THREE.Vector3 }[];
 }
 
-const KEYPOINT_NAMES = [
+export const KEYPOINT_NAMES = [
   'centroid',
   'obb_lbn',
   'obb_rbn',

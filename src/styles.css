@@ -2355,6 +2355,24 @@ dialog.confirm-dialog {
   flex-wrap: wrap;
 }
 
+.keypoint-guide {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  line-height: 1.6;
+}
+
+.keypoint-guide ol {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(124px, 1fr));
+  gap: 2px 8px;
+  padding-inline-start: 20px;
+  margin: 6px 0 0;
+}
+
+.keypoint-guide .mono {
+  color: var(--text-primary);
+}
+
 .code-block {
   display: block;
   background: var(--surface-1);

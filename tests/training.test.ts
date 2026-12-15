@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { buildDatasetFiles } from '../src/core/exporter.ts';
 import type { CapturedSample } from '../src/types.ts';
@@ -25,19 +28,24 @@ test('generated trainer never activates a task by replacing the original labels'
 const commands = process.env.PYTHON ? [[process.env.PYTHON]] :
   process.platform === 'win32' ? [['py', '-3'], ['python']] : [['python3'], ['python']];
 const python = commands.find(([cmd, ...args]) =>
-  spawnSync(cmd, [...args, '-c', 'import sys; sys.exit(sys.version_info < (3, 8))']).status === 0,
+  spawnSync(cmd, [...args, '-c', 'import sys; sys.exit(sys.version_info < (3, 8))'], { stdio: 'ignore' }).status === 0,
 );
 
 test('real Python launcher isolates four label sets, repeated runs, training errors and missing inputs',
   { skip: !python && 'Set PYTHON to a Python 3.8+ interpreter to run this integration test' },
-  async () => {
+  async t => {
     const entries = await Promise.all(files.map(async ({ path, bytes }) => {
       const data = bytes instanceof Blob ? await bytes.arrayBuffer() : bytes;
       return [path, Buffer.from(data).toString('base64')];
     }));
     const [cmd, ...args] = python!;
-    const run = spawnSync(cmd, [...args, '-X', 'utf8', '-c', mockTraining], {
-      input: JSON.stringify(Object.fromEntries(entries)), encoding: 'utf8', timeout: 20000,
+    // A restricted child-process pipe may never deliver EOF to Python's json.load.
+    const dir = mkdtempSync(join(tmpdir(), 'orbital-training-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const fixture = join(dir, 'dataset.json');
+    writeFileSync(fixture, JSON.stringify(Object.fromEntries(entries)));
+    const run = spawnSync(cmd, [...args, '-X', 'utf8', '-c', mockTraining, fixture], {
+      stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 20000,
     });
     assert.ifError(run.error);
     assert.equal(run.status, 0, run.stdout + run.stderr);
@@ -110,7 +118,7 @@ def launch(error=None):
 
 with tempfile.TemporaryDirectory() as base:
     root = Path(base).resolve() / '数据集 #1'
-    for name, data in json.load(sys.stdin).items():
+    for name, data in json.loads(Path(sys.argv[1]).read_text(encoding='utf8')).items():
         target = root / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(base64.b64decode(data))

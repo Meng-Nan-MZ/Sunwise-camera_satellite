@@ -121,6 +121,12 @@ export function validateTrajectory(waypoints: readonly TrajectoryWaypoint[]): vo
   }
 }
 
+export function batchDistanceMode(config: BatchSynthConfig) {
+  return config.distanceMode === undefined
+    ? (config.strategy === 'custom_trajectory' ? 'trajectory' : 'range')
+    : config.distanceMode;
+}
+
 export function validateBatchConfig(config: BatchSynthConfig, startIndex = 0): void {
   if (!config) throw new Error('缺少批量合成参数。');
   integer('起始编号', startIndex, [0, Number.MAX_SAFE_INTEGER]);
@@ -134,7 +140,16 @@ export function validateBatchConfig(config: BatchSynthConfig, startIndex = 0): v
     'fibonacci_sphere', 'random_so3', 'flyby_sequence', 'custom_trajectory',
   ]);
   if (config.strategy === 'custom_trajectory') validateTrajectory(config.trajectoryWaypoints);
-  interval('拍摄距离（km）', config.distanceRangeKm, CAPTURE_LIMITS.batchDistanceKm);
+  const mode = batchDistanceMode(config);
+  choice('距离模式', mode, ['range', 'manual', 'trajectory']);
+  if (mode === 'trajectory' && config.strategy !== 'custom_trajectory') {
+    throw new Error('跟随节点距离仅适用于自定义轨迹。');
+  }
+  if (mode === 'manual') {
+    between('手动距离（km）', config.manualDistanceKm ?? NaN, CAPTURE_LIMITS.distanceKm);
+  } else if (mode === 'range') {
+    interval('拍摄距离（km）', config.distanceRangeKm, CAPTURE_LIMITS.batchDistanceKm);
+  }
   interval('太阳高度角（°）', config.sunElevationRange, [-85, 85]);
   interval('太阳光强', config.sunIntensityRange, [0, Infinity]);
   between('最大偏移比例', config.maxShiftRatio, [0, CAPTURE_LIMITS.shift[1]]);

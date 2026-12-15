@@ -41,7 +41,9 @@ import {
 } from './poseTruth.ts';
 import { runReadout, runRenoise } from './workerClient.ts';
 import type { ReadoutResult, RenoiseResult } from './imagePipeline.ts';
-import { CAPTURE_LIMITS, validateBatchConfig, validateCaptureOptions, validateNegativeOptions } from './validation.ts';
+import {
+  CAPTURE_LIMITS, batchDistanceMode, validateBatchConfig, validateCaptureOptions, validateNegativeOptions,
+} from './validation.ts';
 import { sha256Hex, tierNoiseSeed } from './noiseManifest.ts';
 export { tierNoiseSeed };
 
@@ -950,6 +952,8 @@ export class OrbitalCaptureEngine {
     const positiveTotal = models.length * config.samplesPerModel;
     const negativeRatio = config.negativeRatio;
     let total = positiveTotal + Math.round(positiveTotal * negativeRatio);
+    const distanceMode = batchDistanceMode(config);
+    const manualDistanceKm = config.manualDistanceKm;
     const [minDist, maxDist] = config.distanceRangeKm;
     const [minEl, maxEl] = config.sunElevationRange;
     const [minInt, maxInt] = config.sunIntensityRange;
@@ -1069,17 +1073,17 @@ export class OrbitalCaptureEngine {
           if (signal.aborted) break;
 
           let quat: [number, number, number, number];
-          let distanceKm: number;
           let shiftX: number;
           let shiftY: number;
 
           const strategy: SamplingStrategy = config.strategy;
           const progressNorm = config.samplesPerModel > 1 ? i / (config.samplesPerModel - 1) : 0;
 
-          if (strategy === 'custom_trajectory') {
-            const interp = interpolateTrajectoryWaypoints(config.trajectoryWaypoints, progressNorm);
+          const interp = strategy === 'custom_trajectory'
+            ? interpolateTrajectoryWaypoints(config.trajectoryWaypoints, progressNorm)
+            : null;
+          if (interp) {
             quat = interp.quaternionXYZW;
-            distanceKm = interp.distanceKm;
             if (config.maxShiftRatio > 0) {
               const [jitterX, jitterY] = sampleStratifiedShift2D(
                 startIndex + issued + skipped,
@@ -1102,17 +1106,23 @@ export class OrbitalCaptureEngine {
               quat = sampleUniformQuaternion(rng);
             }
 
-            distanceKm =
-              strategy === 'flyby_sequence' && config.samplesPerModel > 1
-                ? maxDist - (maxDist - minDist) * progressNorm
-                : rng.range(minDist, maxDist);
-
             [shiftX, shiftY] = sampleStratifiedShift2D(
               startIndex + issued + skipped,
               config.maxShiftRatio,
               haltonOffsetU,
               haltonOffsetV,
             );
+          }
+
+          let distanceKm: number;
+          if (distanceMode === 'manual') {
+            distanceKm = manualDistanceKm!;
+          } else if (distanceMode === 'trajectory') {
+            distanceKm = interp!.distanceKm;
+          } else if (strategy === 'flyby_sequence' && config.samplesPerModel > 1) {
+            distanceKm = maxDist - (maxDist - minDist) * progressNorm;
+          } else {
+            distanceKm = rng.range(minDist, maxDist);
           }
 
           const sunAzimuthDeg = config.randomizeSun ? rng.range(-180, 180) : 42;

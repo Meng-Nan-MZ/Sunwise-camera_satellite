@@ -1,6 +1,7 @@
 export type BackdropMode = 'black' | 'starfield' | 'earth_limb' | 'earth_nadir' | 'mixed';
 export type ConcreteBackdrop = 'black' | 'starfield' | 'earth_limb' | 'earth_nadir';
 export type SensorColorMode = 'mono' | 'rgb';
+export type DistanceMode = 'manual' | 'range' | 'trajectory';
 export type SamplingStrategy =
   | 'fibonacci_sphere'
   | 'random_so3'
@@ -86,6 +87,10 @@ export interface BatchSynthConfig {
   colorMode: SensorColorMode;
   imageFormat: 'png' | 'jpeg';
   includeMasks: boolean;
+  /** Older configs omit this and follow the original sampling strategy. */
+  distanceMode?: DistanceMode;
+  /** Snapshot of the viewfinder distance at batch start, required in manual mode. */
+  manualDistanceKm?: number;
   distanceRangeKm: [number, number];
   /** Waypoints used when strategy === 'custom_trajectory' (supports 2+ keyframes or recorded path) */
   trajectoryWaypoints: TrajectoryWaypoint[];

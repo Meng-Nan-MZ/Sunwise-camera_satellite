@@ -3,6 +3,7 @@ import type { CapturedSample } from '../types.ts';
 import { serializeYoloPoseKeypoints } from '../core/exporter.ts';
 import { buildPoseJsonRecord } from '../core/poseTruth.ts';
 import { OBB_EDGES } from './OpticalViewfinder.tsx';
+import { KEYPOINT_DESCRIPTION, KEYPOINT_LEGEND } from './keypointLegend.ts';
 
 interface Props {
   sample: CapturedSample | null;
@@ -376,6 +377,17 @@ export default function DatasetInspectorModal({
                     {copied ? '已复制' : '复制'}
                   </button>
                 </div>
+                {labelTab === 'pose' && (
+                  <div className="keypoint-guide">
+                    {KEYPOINT_DESCRIPTION}
+                    <div>方向按模型局部坐标命名，图例顺序与标注一致。</div>
+                    <ol>
+                      {KEYPOINT_LEGEND.map(({ name, label }) => (
+                        <li key={name}><span className="mono">{name}</span> {label}</li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
                 {labelTab === 'pose_json' ? (
                   <pre
                     key="pose_json"
